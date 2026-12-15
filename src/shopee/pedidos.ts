@@ -14,6 +14,7 @@ import type { Cache } from '../lib/cache/cache.js';
 import type { ClienteShopee } from './cliente.js';
 import { CAMINHOS, JANELA_MAX_S, PEDIDOS_POR_PAGINA, DETALHE_POR_CHAMADA, CAMPOS_DETALHE } from './contrato.js';
 import { mesclarColecao } from './store.js';
+import { ShopeeHttpError } from './erros.js';
 
 export interface ItemPedidoShopee {
   itemId: string;
@@ -90,7 +91,18 @@ const K = { cursor: 'shp:pedidos:cursor', job: 'shp:pedidos:job' };
 
 /** Cursor: até onde (segundos, update_time) a coleção cobre COM CERTEZA. */
 interface Cursor { ate: number }
-interface Job { de: number; ate: number; janelaDe: number; pagina: string; paginas: number; lidos: number }
+interface Job { de: number; ate: number; janelaDe: number; pagina: string; paginas: number; lidos: number; recusadas?: number }
+
+/**
+ * A documentação oficial limita cada consulta a 15 dias e NÃO declara limite
+ * de quanto tempo para trás. Por segurança, se a Shopee recusar como
+ * parâmetro inválido uma janela ANTIGA (mais de 30 dias), a janela é pulada,
+ * contada e registrada — a carga nunca trava num histórico que a API não
+ * serve. Recusa de janela recente continua sendo erro.
+ */
+const IDADE_MIN_PULO_S = 30 * 86_400;
+const K_HIST = 'shp:pedidos:historico';
+interface Historico { janelasRecusadas: number; primeiraJanelaAceita: number | null }
 
 export interface ResultadoPedidos {
   concluido: boolean;
@@ -129,11 +141,27 @@ export async function sincronizarPedidos(cache: Cache, cliente: ClienteShopee, o
   let chamadas = 0, pedidos = 0;
   while (chamadas < maxChamadas && (o.prazo === undefined || agora() < o.prazo)) {
     const janelaAte = Math.min(job.janelaDe + JANELA_MAX_S, job.ate);
-    const lista: RespostaLista = await cliente.get<RespostaLista>(CAMINHOS.listaPedidos, {
-      time_range_field: 'update_time', time_from: job.janelaDe, time_to: janelaAte,
-      page_size: PEDIDOS_POR_PAGINA, cursor: job.pagina || undefined,
-    });
+    let lista: RespostaLista;
+    try {
+      lista = await cliente.get<RespostaLista>(CAMINHOS.listaPedidos, {
+        time_range_field: 'update_time', time_from: job.janelaDe, time_to: janelaAte,
+        page_size: PEDIDOS_POR_PAGINA, cursor: job.pagina || undefined,
+      });
+    } catch (e) {
+      const antiga = Math.floor(agora() / 1000) - janelaAte > IDADE_MIN_PULO_S;
+      if (!(e instanceof ShopeeHttpError && antiga && !job.pagina && /param/i.test(e.tipo ?? ''))) throw e;
+      chamadas++;
+      const h = (await lerJson<Historico>(cache, K_HIST)) ?? { janelasRecusadas: 0, primeiraJanelaAceita: null };
+      await cache.set(K_HIST, JSON.stringify({ ...h, janelasRecusadas: h.janelasRecusadas + 1 }));
+      job = { ...job, janelaDe: janelaAte, recusadas: (job.recusadas ?? 0) + 1 };
+      await cache.set(K.job, JSON.stringify(job));
+      continue;
+    }
     chamadas++;
+    {
+      const h = (await lerJson<Historico>(cache, K_HIST)) ?? { janelasRecusadas: 0, primeiraJanelaAceita: null };
+      if (h.primeiraJanelaAceita === null || job.janelaDe < h.primeiraJanelaAceita) await cache.set(K_HIST, JSON.stringify({ ...h, primeiraJanelaAceita: job.janelaDe }));
+    }
     const sns = Array.from(new Set((lista.order_list ?? []).map(x => x.order_sn).filter(s => typeof s === 'string' && s)));
     const lote: PedidoShopee[] = [];
     for (let i = 0; i < sns.length; i += DETALHE_POR_CHAMADA) {
@@ -161,10 +189,14 @@ export async function sincronizarPedidos(cache: Cache, cliente: ClienteShopee, o
   return { concluido: false, chamadas, pedidos, janela: { de: iso(job.de)!, ate: iso(job.ate)! }, cobertoAte: cursor ? iso(cursor.ate) : null };
 }
 
-export async function estadoPedidos(cache: Cache): Promise<{ cobertoAte: string | null; jobEmAndamento: boolean; lidoAteAgora: string | null }> {
+export async function estadoPedidos(cache: Cache): Promise<{ cobertoAte: string | null; jobEmAndamento: boolean; lidoAteAgora: string | null; janelasRecusadas: number; primeiraJanelaAceita: string | null }> {
   const c = await lerJson<Cursor>(cache, K.cursor);
   const j = await lerJson<Job>(cache, K.job);
-  return { cobertoAte: c ? iso(c.ate) : null, jobEmAndamento: j !== null, lidoAteAgora: j ? iso(j.janelaDe) : null };
+  const h = await lerJson<Historico>(cache, K_HIST);
+  return {
+    cobertoAte: c ? iso(c.ate) : null, jobEmAndamento: j !== null, lidoAteAgora: j ? iso(j.janelaDe) : null,
+    janelasRecusadas: h?.janelasRecusadas ?? 0, primeiraJanelaAceita: h?.primeiraJanelaAceita ? iso(h.primeiraJanelaAceita) : null,
+  };
 }
 
 async function lerJson<T>(cache: Cache, k: string): Promise<T | null> {

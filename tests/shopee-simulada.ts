@@ -35,6 +35,9 @@ export interface CenarioShopee {
   pedidos: PedidoApi[];
   escrow?: Record<string, Record<string, unknown>>;
   loja?: { shop_name: string; region: string };
+  /** Income Details: repasses liberados (com data) e pendentes. */
+  liberados?: Array<{ order_sn: string; released_amount: number; actual_payout_time: number; description?: string }>;
+  pendentes?: Array<{ order_sn: string; estimated_escrow_amount: number | null; estimated_payout_time?: number }>;
   /** Força erro "too many request" nas próximas N chamadas de API da loja. */
   limite?: number;
   /** Próxima renovação de token é recusada. */
@@ -117,6 +120,25 @@ export function criarShopeeSimulada(c: CenarioShopee) {
         return campos.includes('item_list') ? resto : { ...resto, item_list: undefined };
       });
       return resp(200, { request_id: 'r', error: '', response: { order_list: lista } });
+    }
+    if (caminho === '/api/v2/payment/get_income_detail') {
+      const st = Number(p.income_status);
+      const ps = Number(p.page_size);
+      if (![1, 2].includes(st) || !(ps >= 1) || !/^\d{4}-\d{2}-\d{2}$/.test(p.date_from ?? '') || !/^\d{4}-\d{2}-\d{2}$/.test(p.date_to ?? '')) return erro('error_param');
+      const de = Date.parse(p.date_from + 'T00:00:00Z'), ate = Date.parse(p.date_to + 'T00:00:00Z');
+      if (!(ate > de) || (ate - de) / 86400000 > 14) return erro('error_param');
+      let todos: any[];
+      if (st === 1) {
+        // Loja local: Released filtrado pela data de liberação (dia inteiro de date_to incluído).
+        todos = (c.liberados ?? []).filter(l => l.actual_payout_time * 1000 >= de && l.actual_payout_time * 1000 < ate + 86400000)
+          .map(l => ({ order_sn: l.order_sn, description: l.description ?? 'Order Income', status: 'The payment has been successfully transferred.', currency: 'Brazilian Real', released_amount: l.released_amount, actual_payout_time: l.actual_payout_time }));
+      } else {
+        todos = (c.pendentes ?? []).map(x => ({ order_sn: x.order_sn, description: 'Order Income', currency: 'Brazilian Real', estimated_escrow_amount: x.estimated_escrow_amount ?? undefined, estimated_payout_time: x.estimated_payout_time }));
+      }
+      const ini = p.cursor ? Number(p.cursor) : 0;
+      const pag = todos.slice(ini, ini + ps);
+      const prox = ini + ps < todos.length ? String(ini + ps) : '';
+      return resp(200, { request_id: 'r', error: '', response: { income_detail_list: pag, next_page: { cursor: prox, page_size: ps } } });
     }
     if (caminho === '/api/v2/payment/get_escrow_detail') {
       const e = c.escrow?.[p.order_sn];

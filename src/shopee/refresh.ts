@@ -11,6 +11,7 @@ import { readManifest } from '../lib/orders-store.js';
 import { executarPassoShopee, type ResultadoPassoShopee, type OpcoesPasso } from './sync.service.js';
 import { estadoPedidos } from './pedidos.js';
 import { estadoAutorizacao } from './auth.js';
+import { estadoRepasses } from './repasses.js';
 
 const K = { intervalo: 'shp:refresh:intervalo' };
 export const INTERVALO_MINIMO_S = 120;
@@ -44,7 +45,10 @@ export async function estadoAtualizacaoShopee(cache: Cache, agora = Date.now()) 
   const ultimo = await cache.get('shp:sync:ultimo');
   const cob = await estadoPedidos(cache);
   const auth = await estadoAutorizacao(cache, agora);
+  const rep = await estadoRepasses(cache);
   return {
+    repassesLiberadosLidosAte: rep.liberadosLidosAte,
+    repassesPendentesLidosEm: rep.pendentesLidosEm,
     ultimoPasso: ultimo ? JSON.parse(ultimo) as { em: string; ok: boolean; motivo: string | null; etapas: Record<string, string> } : null,
     pedidosLidosAte: cob.cobertoAte,
     cargaEmAndamento: cob.jobEmAndamento,

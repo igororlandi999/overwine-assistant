@@ -19,12 +19,13 @@ import { criarClienteShopee, type ClienteShopee } from './cliente.js';
 import { estadoAutorizacao, type DepsShopee } from './auth.js';
 import { sincronizarPedidos, estadoPedidos } from './pedidos.js';
 import { sincronizarEscrow } from './financeiro.js';
+import { sincronizarRepasses, estadoRepasses } from './repasses.js';
 import { lerManifesto } from './store.js';
 import { publicarLeitura } from './leitura.js';
 import { ShopeeAutorizacaoError, ShopeeErro, ShopeeLimiteError, ShopeePermissaoError } from './erros.js';
 
-export type EtapaShopee = 'pedidos' | 'escrow';
-export const ETAPAS_SHOPEE: readonly EtapaShopee[] = ['pedidos', 'escrow'];
+export type EtapaShopee = 'pedidos' | 'escrow' | 'repasses';
+export const ETAPAS_SHOPEE: readonly EtapaShopee[] = ['pedidos', 'escrow', 'repasses'];
 
 export type ResultadoEtapa =
   | { status: 'concluida' | 'parcial'; detalhe: Record<string, unknown> }
@@ -74,9 +75,12 @@ export async function executarPassoShopee(cache: Cache, conta: Conta, o: OpcoesP
         if (etapa === 'pedidos') {
           const r = await sincronizarPedidos(cache, cliente, { conta: conta.id, agora, prazo, cargaInicialDias: o.cargaInicialDias });
           res.etapas.pedidos = { status: r.concluido ? 'concluida' : 'parcial', detalhe: { ...r } };
-        } else {
+        } else if (etapa === 'escrow') {
           const r = await sincronizarEscrow(cache, cliente, { agora, prazo });
           res.etapas.escrow = { status: r.concluido ? 'concluida' : 'parcial', detalhe: { ...r } };
+        } else {
+          const r = await sincronizarRepasses(cache, cliente, { agora, prazo, cargaInicialDias: o.cargaInicialDias });
+          res.etapas.repasses = { status: r.concluido ? 'concluida' : 'parcial', detalhe: { ...r } };
         }
       } catch (e) {
         if (e instanceof ShopeeAutorizacaoError) {
@@ -108,8 +112,8 @@ export async function executarPassoShopee(cache: Cache, conta: Conta, o: OpcoesP
 
 /** Saúde da integração para diagnóstico e para a tela. Só cache, sem chamar a Shopee, sem segredo. */
 export async function estadoShopee(cache: Cache, conta: Conta, agora = Date.now()) {
-  const [pedidos, escrow, cob, ultimo, auth] = await Promise.all([
-    lerManifesto(cache, 'pedidos'), lerManifesto(cache, 'escrow'), estadoPedidos(cache), cache.get(K.ultimo), estadoAutorizacao(cache, agora),
+  const [pedidos, escrow, cob, ultimo, auth, rep] = await Promise.all([
+    lerManifesto(cache, 'pedidos'), lerManifesto(cache, 'escrow'), estadoPedidos(cache), cache.get(K.ultimo), estadoAutorizacao(cache, agora), estadoRepasses(cache),
   ]);
   return {
     conta: conta.id,
@@ -119,6 +123,8 @@ export async function estadoShopee(cache: Cache, conta: Conta, agora = Date.now(
     autorizacao: auth,
     pedidos: { total: pedidos?.total ?? 0, atualizadoEm: pedidos?.atualizadoEm ?? null, cobertoAte: cob.cobertoAte, jobEmAndamento: cob.jobEmAndamento, lidoAteAgora: cob.lidoAteAgora },
     escrow: { total: escrow?.total ?? 0, atualizadoEm: escrow?.atualizadoEm ?? null },
+    repasses: rep,
+    historico: { janelasRecusadas: cob.janelasRecusadas, primeiraJanelaAceita: cob.primeiraJanelaAceita },
     ultimoPasso: ultimo ? JSON.parse(ultimo) as unknown : null,
   };
 }

@@ -246,9 +246,11 @@ export const SHP = 'alemmar-shopee';
  * os status que importam (concluído, enviado, a enviar, cancelado, não pago,
  * em devolução) e repasse (escrow) nos concluídos e enviados. Valores inventados.
  */
-export function pedidosShopeeSimulados(agoraS: number): { pedidos: PedidoApi[]; escrow: Record<string, Record<string, unknown>> } {
+export function pedidosShopeeSimulados(agoraS: number): { pedidos: PedidoApi[]; escrow: Record<string, Record<string, unknown>>; liberados: Array<{ order_sn: string; released_amount: number; actual_payout_time: number }>; pendentes: Array<{ order_sn: string; estimated_escrow_amount: number | null; estimated_payout_time?: number }> } {
   const pedidos: PedidoApi[] = [];
   const escrow: Record<string, Record<string, unknown>> = {};
+  const liberados: Array<{ order_sn: string; released_amount: number; actual_payout_time: number }> = [];
+  const pendentes: Array<{ order_sn: string; estimated_escrow_amount: number | null; estimated_payout_time?: number }> = [];
   const ciclo = ['COMPLETED', 'COMPLETED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'READY_TO_SHIP', 'COMPLETED', 'CANCELLED', 'COMPLETED', 'UNPAID', 'TO_RETURN'];
   for (let i = 0; i < 40; i++) {
     const st = ciclo[i % ciclo.length];
@@ -265,9 +267,13 @@ export function pedidosShopeeSimulados(agoraS: number): { pedidos: PedidoApi[]; 
         escrow_amount: Math.round((bruto - comissao - servico - (st === 'TO_RETURN' ? bruto : 0)) * 100) / 100,
         seller_return_refund: st === 'TO_RETURN' ? bruto : 0,
       }, st === 'TO_RETURN' ? { return_order_sn_list: ['R' + sn] } : {});
+      const repasse = Math.round((bruto - comissao - servico - (st === 'TO_RETURN' ? bruto : 0)) * 100) / 100;
+      // Concluído há mais de 2 dias: liberado. Os demais: pendentes, com a estimativa da Shopee.
+      if (st === 'COMPLETED' && criado < agoraS - 2 * 86400) liberados.push({ order_sn: sn, released_amount: repasse, actual_payout_time: criado + 2 * 86400 });
+      else pendentes.push({ order_sn: sn, estimated_escrow_amount: repasse, estimated_payout_time: agoraS + 5 * 86400 });
     }
   }
-  return { pedidos, escrow };
+  return { pedidos, escrow, liberados, pendentes };
 }
 
 export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
@@ -296,7 +302,7 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   // sincronização até concluir, como a reconciliação faria.
   if (op.shopee) {
     const dados = pedidosShopeeSimulados(Math.floor(Date.now() / 1000));
-    const shp = criarShopeeSimulada({ pedidos: dados.pedidos, escrow: dados.escrow, loja: { shop_name: 'Overwine (simulada)', region: 'BR' } });
+    const shp = criarShopeeSimulada({ pedidos: dados.pedidos, escrow: dados.escrow, liberados: dados.liberados, pendentes: dados.pendentes, loja: { shop_name: 'Overwine (simulada)', region: 'BR' } });
     const antes = globalThis.fetch;
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : input.url;

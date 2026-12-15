@@ -20,8 +20,15 @@
  * frete, cupons (do vendedor e da Shopee) e moedas. O cupom do vendedor e a
  * comissão aparecem no financeiro (escrow), nunca descontados do bruto.
  *
- * LÍQUIDO = escrow_amount (depois de ajustes, quando a Shopee informa), só de
- * pedidos com escrow FINAL. Nunca é estimado por percentual.
+ * LÍQUIDO, em três partes que nunca se misturam (revisão de 15/12/2026):
+ *   - confirmado = repasse LIBERADO pela Shopee (get_income_detail, Released);
+ *   - a receber  = repasse PENDENTE, no valor que a própria Shopee estima
+ *                  (estimated_escrow_amount) — previsto, nunca recebido;
+ *   - sem informação = venda que a Shopee ainda não lista em nenhum dos dois.
+ * O líquido TOTAL do período (`liquidoCompleto`) só existe quando toda venda
+ * do período tem repasse liberado e nenhuma está pendente. Nada é estimado
+ * por percentual. O escrow por pedido continua sendo a fonte da COMPOSIÇÃO
+ * (comissão, taxas, cupons, frete, reembolso).
  *
  * LOGÍSTICA (preservada): fulfilled_by_shopee → `shopee_full`; demais →
  * `shopee_vendedor`; ausente → null. Nunca vira `fulfillment` (Full do ML).
@@ -36,6 +43,7 @@ import { STATUS_SHOPEE } from './contrato.js';
 import { lerColecao } from './store.js';
 import type { PedidoShopee } from './pedidos.js';
 import type { EscrowShopee } from './financeiro.js';
+import type { RepasseLiberado, RepassePendente } from './repasses.js';
 
 export const PREFIXO = 'shopee:';
 export function statusDeLeitura(s: string | null): string {
@@ -183,7 +191,25 @@ export interface FinanceiroShopeeDoPeriodo {
   /** Desconto do próprio vendedor no preço (já fora do bruto, que usa o preço com desconto). */
   descontoVendedor: number;
   devolucoes: { pedidos: number };
-  /** Líquido do período: só quando TODAS as vendas têm escrow final. */
+  /**
+   * Repasses oficiais (Income Details). `lido: false` = a etapa de repasses
+   * ainda não leu a Shopee: confirmado/a receber ficam null, nunca zero.
+   */
+  repasses: {
+    lido: boolean;
+    vendasLiberadas: number;
+    vendasPendentes: number;
+    vendasSemInformacao: number;
+    /** Soma do que a Shopee LIBEROU para as vendas do período. */
+    liquidoConfirmado: number | null;
+    /** Bruto (valor dos produtos) das vendas com repasse liberado. */
+    brutoConfirmado: number;
+    /** Soma do que a Shopee ESTIMA repassar às vendas pendentes. Previsto, não recebido. */
+    liquidoAReceber: number | null;
+    /** Vendas pendentes sem valor estimado informado pela Shopee. */
+    pendentesSemValor: number;
+  };
+  /** Líquido do período: só quando TODA venda tem repasse liberado e nenhuma está pendente. */
   liquidoCompleto: number | null;
   moeda: string | null;
 }
@@ -191,6 +217,7 @@ export interface FinanceiroShopeeDoPeriodo {
 export function financeiroShopeeDoPeriodo(
   vendas: ReadonlyArray<{ id: string | number; paid_amount: number | null }>,
   escrows: readonly EscrowShopee[],
+  repasses: { liberados: readonly RepasseLiberado[]; pendentes: readonly RepassePendente[]; lidos: boolean } = { liberados: [], pendentes: [], lidos: false },
 ): FinanceiroShopeeDoPeriodo {
   const por = new Map(escrows.map(e => [e.orderSn, e]));
   const r: FinanceiroShopeeDoPeriodo = {
@@ -198,7 +225,9 @@ export function financeiroShopeeDoPeriodo(
     brutoComEscrowFinal: 0, liquidoFinal: 0, liquidoProvisorio: 0,
     custos: { comissao: 0, taxaServico: 0, taxaTransacao: 0, comissaoAfiliados: 0, cupomVendedor: 0, freteVendedor: 0, reembolsoDevolucao: 0, ajustes: 0, impostos: 0 },
     bancadoPelaShopee: { cupomShopee: 0, descontoShopee: 0, moedas: 0, subsidioFrete: 0 },
-    descontoVendedor: 0, devolucoes: { pedidos: 0 }, liquidoCompleto: null, moeda: 'BRL',
+    descontoVendedor: 0, devolucoes: { pedidos: 0 },
+    repasses: { lido: repasses.lidos, vendasLiberadas: 0, vendasPendentes: 0, vendasSemInformacao: 0, liquidoConfirmado: null, brutoConfirmado: 0, liquidoAReceber: null, pendentesSemValor: 0 },
+    liquidoCompleto: null, moeda: 'BRL',
   };
   const s = (v: number | null) => v ?? 0;
   for (const v of vendas) {
@@ -224,7 +253,34 @@ export function financeiroShopeeDoPeriodo(
   for (const k of Object.keys(r.custos) as Array<keyof typeof r.custos>) r.custos[k] = arred(r.custos[k]);
   for (const k of Object.keys(r.bancadoPelaShopee) as Array<keyof typeof r.bancadoPelaShopee>) r.bancadoPelaShopee[k] = arred(r.bancadoPelaShopee[k]);
   r.descontoVendedor = arred(r.descontoVendedor);
-  r.liquidoCompleto = vendas.length > 0 && r.pedidos.escrowFinal === vendas.length ? r.liquidoFinal : (vendas.length === 0 ? 0 : null);
+  // Repasses oficiais: liberado (confirmado), pendente (a receber), ou nenhum.
+  const lib = new Map<string, number>();
+  for (const l of repasses.liberados) lib.set(l.orderSn, (lib.get(l.orderSn) ?? 0) + l.valor);
+  const pend = new Map<string, number | null>();
+  for (const p of repasses.pendentes) {
+    const atual = pend.get(p.orderSn);
+    pend.set(p.orderSn, p.estimado === null ? (atual ?? null) : (atual ?? 0) + p.estimado);
+  }
+  const rp = r.repasses;
+  if (repasses.lidos) {
+    let conf = 0, aRec = 0;
+    for (const v of vendas) {
+      const id = String(v.id);
+      // Pendente vence: pedido com parte liberada e parte pendente ainda não está quitado.
+      if (pend.has(id)) {
+        rp.vendasPendentes++;
+        const e = pend.get(id);
+        if (e === null || e === undefined) rp.pendentesSemValor++; else aRec += e;
+        if (lib.has(id)) conf += lib.get(id)!;
+      } else if (lib.has(id)) { rp.vendasLiberadas++; conf += lib.get(id)!; rp.brutoConfirmado += s(v.paid_amount); }
+      else rp.vendasSemInformacao++;
+    }
+    rp.liquidoConfirmado = arred(conf);
+    rp.liquidoAReceber = arred(aRec);
+    rp.brutoConfirmado = arred(rp.brutoConfirmado);
+  }
+  r.liquidoCompleto = vendas.length === 0 ? 0
+    : repasses.lidos && rp.vendasLiberadas === vendas.length ? rp.liquidoConfirmado : null;
   return r;
 }
 

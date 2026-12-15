@@ -21,7 +21,7 @@ import type { Cache } from '../lib/cache/cache.js';
 import { cacheDaConta } from '../lib/cache/conta-cache.js';
 import { contaPorId, type Conta } from '../config/contas.js';
 import { lerConfigConta, type ConfigApp } from './config.js';
-import { CAMINHOS } from './contrato.js';
+import { CAMINHOS, LINK_AUTORIZACAO_TTL_S } from './contrato.js';
 import { assinar, baseAssinatura, chamarHttp } from './http.js';
 import {
   K, trocarCode, montarCadeia, parseCadeia, impressao, type DepsShopee, type LojaShopee, type Cadeia,
@@ -77,7 +77,8 @@ export async function iniciarAutorizacao(cache: Cache, idConta: string, ctx: { s
   const state = randomBytes(24).toString('hex');
   const reg: RegistroState = { sessao: impressao(ctx.sessaoId), conta: conta.id, criadoEm: agora };
   await cache.set(KA.state(state), JSON.stringify(reg), STATE_TTL_S);
-  return { url: montarLinkAutorizacao(cfg, state, agora), expiraEmS: STATE_TTL_S };
+  // O state vale 10 min (o code vale 10 min), mas o LINK vale 5 (timestamp do sign).
+  return { url: montarLinkAutorizacao(cfg, state, agora), expiraEmS: LINK_AUTORIZACAO_TTL_S };
 }
 
 async function consumirState(cache: Cache, state: unknown): Promise<RegistroState | null> {

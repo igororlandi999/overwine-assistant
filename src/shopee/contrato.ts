@@ -30,6 +30,8 @@ export const CAMINHOS = {
   listaPedidos: '/api/v2/order/get_order_list',
   detalhePedidos: '/api/v2/order/get_order_detail',
   escrow: '/api/v2/payment/get_escrow_detail',
+  /** Repasses por pedido na visão "Income Details" do Seller Center (liberado / pendente). */
+  renda: '/api/v2/payment/get_income_detail',
 } as const;
 export type CaminhoShopee = typeof CAMINHOS[keyof typeof CAMINHOS];
 
@@ -39,8 +41,22 @@ export type CaminhoShopee = typeof CAMINHOS[keyof typeof CAMINHOS];
  * aqui, e o cliente recusa qualquer caminho fora desta lista antes da rede.
  */
 export const CAMINHOS_LEITURA: ReadonlySet<string> = new Set([
-  CAMINHOS.loja, CAMINHOS.listaPedidos, CAMINHOS.detalhePedidos, CAMINHOS.escrow,
+  CAMINHOS.loja, CAMINHOS.listaPedidos, CAMINHOS.detalhePedidos, CAMINHOS.escrow, CAMINHOS.renda,
 ]);
+
+/**
+ * get_income_detail (lançada pela Shopee em 14/10/2025; documentação conferida
+ * em 15/12/2026). Loja LOCAL (Brasil): income_status 1 = Released (liberado),
+ * 2 = Pending (pendente). Para Released, date_from/date_to (YYYY-MM-DD) são a
+ * data de liberação do repasse, com no máximo 14 dias; para Pending, a Shopee
+ * devolve tudo o que está pendente agora e ignora as datas.
+ */
+export const RENDA_STATUS = { liberado: 1, pendente: 2 } as const;
+export const RENDA_JANELA_MAX_DIAS = 14;
+export const RENDA_POR_PAGINA = 50;
+
+/** O link de autorização (sign com timestamp) vale 5 minutos (Developer Guide, Autorização). */
+export const LINK_AUTORIZACAO_TTL_S = 300;
 
 /** get_order_list aceita no máximo 15 dias por consulta. */
 export const JANELA_MAX_S = 15 * 86_400;

@@ -10,7 +10,7 @@
  */
 import type { Cache } from '../lib/cache/cache.js';
 
-export type Colecao = 'pedidos' | 'escrow';
+export type Colecao = 'pedidos' | 'escrow' | 'repasses-liberados' | 'repasses-pendentes';
 
 export interface ManifestoShp {
   versao: number;

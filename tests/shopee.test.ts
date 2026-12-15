@@ -132,6 +132,13 @@ function cenario(): CenarioShopee {
       '2612B': escrowApi({ escrow_amount: 160.5, order_discounted_price: 199.9 }),
       '2511Z': escrowApi({ escrow_amount: 70, total_adjustment_amount: -2 }),
     },
+    // Income Details: A e Z liberados (Z com ajuste em linha separada), B pendente, E sem nada.
+    liberados: [
+      { order_sn: '2612A', released_amount: 78.12, actual_payout_time: S('2026-12-09T12:00:00Z') },
+      { order_sn: '2511Z', released_amount: 70, actual_payout_time: S('2026-11-25T12:00:00Z') },
+      { order_sn: '2511Z', released_amount: -2, actual_payout_time: S('2026-11-28T12:00:00Z'), description: 'Adjustment' },
+    ],
+    pendentes: [{ order_sn: '2612B', estimated_escrow_amount: 160.5, estimated_payout_time: S('2026-12-20T12:00:00Z') }],
   };
 }
 
@@ -359,6 +366,55 @@ describe('sincronização', () => {
   });
 });
 
+describe('repasses e histórico', () => {
+  it('liberados em janelas de até 14 dias, sem duplicar ao reler; pendentes trocados por inteiro', async () => {
+    const cen = cenario();
+    const shp = await autorizar(usarShopee(cen));
+    await sincronizarAteConcluir();
+    const chamadasRenda = shp.chamadas.filter(c => c.caminho === CAMINHOS.renda);
+    expect(chamadasRenda.length).toBeGreaterThan(0);
+    for (const c of chamadasRenda.filter(c => c.params.income_status === '1')) {
+      expect((Date.parse(c.params.date_to) - Date.parse(c.params.date_from)) / 86400000).toBeLessThanOrEqual(14);
+    }
+    expect((await lerColecao<any>(cc(), 'repasses-liberados')).length).toBe(3);
+    expect((await lerColecao<any>(cc(), 'repasses-pendentes')).map((x: any) => x.orderSn)).toEqual(['2612B']);
+    // B é liberado depois: sai dos pendentes, entra nos liberados; nada duplica.
+    cen.pendentes = [];
+    cen.liberados!.push({ order_sn: '2612B', released_amount: 160.5, actual_payout_time: S('2026-12-10T14:00:00Z') });
+    vi.setSystemTime(AGORA + 3600_000);
+    await sincronizarAteConcluir();
+    expect((await lerColecao<any>(cc(), 'repasses-liberados')).length).toBe(4);
+    expect(await lerColecao<any>(cc(), 'repasses-pendentes')).toEqual([]);
+  });
+
+  it('janela antiga recusada pela API é pulada e registrada; a carga não trava', async () => {
+    const cen = cenario();
+    const shp = await autorizar(usarShopee(cen));
+    const real = globalThis.fetch;
+    const corte = S('2026-06-01T00:00:00Z');
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const u = new URL(String(typeof input === 'string' ? input : input.url));
+      if (u.pathname === CAMINHOS.listaPedidos && Number(u.searchParams.get('time_to')) < corte) {
+        return new Response(JSON.stringify({ request_id: 'r', error: 'error_param', message: 'time range too old' }), { status: 200 });
+      }
+      return real(input, init);
+    }) as typeof fetch;
+    const r = await sincronizarAteConcluir();
+    expect(r.concluido).toBe(true);
+    const est = (await chamar(syncHandler, { method: 'POST', headers: adminSync(), body: { conta: 'alemmar-shopee', acao: 'estado' } })).json();
+    expect(est.historico.janelasRecusadas).toBeGreaterThan(0);
+    expect(est.historico.primeiraJanelaAceita).toBeTruthy();
+    expect((await lerColecao<any>(cc(), 'pedidos')).length).toBe(6);
+    void shp;
+  });
+
+  it('link de autorização declara 5 minutos de validade', async () => {
+    usarShopee(cenario());
+    const r = (await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } })).json();
+    expect(r.expira_em_s).toBe(300);
+  });
+});
+
 describe('leitura e indicadores', () => {
   it('projeção: status prefixado, bruto = preço com desconto × quantidade, Full preservado', () => {
     const o = projetarPedido(normalizarPedido(cenario().pedidos[1] as any, 'alemmar-shopee'));
@@ -378,13 +434,35 @@ describe('leitura e indicadores', () => {
     expect(f.liquidoFinal).toBeCloseTo(78.12, 2);
     expect(f.liquidoProvisorio).toBeCloseTo(160.5, 2);
     expect(f.liquidoCompleto).toBeNull();
+    expect(f.repasses).toMatchObject({ lido: false, liquidoConfirmado: null, liquidoAReceber: null });
     expect(f.custos.comissao).toBeCloseTo(27.98, 2);
     expect(f.custos.freteVendedor).toBeCloseTo(0, 2); // 15 − 9,90 − 5,10
     expect(f.bancadoPelaShopee.cupomShopee).toBeCloseTo(10, 2);
-    const so = financeiroShopeeDoPeriodo([vendas[0]], [eA]);
-    expect(so.liquidoCompleto).toBeCloseTo(78.12, 2);
-    const ajuste = financeiroShopeeDoPeriodo([{ id: 'Z', paid_amount: 99.9 }], [normalizarEscrow('Z', escrowApi({ escrow_amount: 70, total_adjustment_amount: -2 }), 'COMPLETED', new Date(AGORA))]);
-    expect(ajuste.liquidoCompleto).toBeCloseTo(68, 2);
+    // Escrow final SEM repasse liberado não fecha o líquido: só a Shopee dizendo que liberou.
+    expect(financeiroShopeeDoPeriodo([vendas[0]], [eA]).liquidoCompleto).toBeNull();
+  });
+
+  it('repasses: confirmado, a receber e sem informação nunca se misturam', () => {
+    const vendas = [{ id: 'A', paid_amount: 99.9 }, { id: 'B', paid_amount: 199.9 }, { id: 'C', paid_amount: 50 }, { id: 'D', paid_amount: 10 }];
+    const rep = {
+      lidos: true,
+      liberados: [
+        { chave: 'a1', orderSn: 'A', descricao: null, valor: 80, pagoEm: null, moeda: null },
+        { chave: 'a2', orderSn: 'A', descricao: 'Adjustment', valor: -1.88, pagoEm: null, moeda: null },
+        { chave: 'd1', orderSn: 'D', descricao: null, valor: 3, pagoEm: null, moeda: null },
+      ],
+      pendentes: [
+        { orderSn: 'B', descricao: null, estimado: 160.5, previstoPara: null, moeda: null, lidoEm: '' },
+        { orderSn: 'D', descricao: 'Adjustment', estimado: null, previstoPara: null, moeda: null, lidoEm: '' },
+      ],
+    };
+    const f = financeiroShopeeDoPeriodo(vendas, [], rep);
+    // D: parte liberada e parte pendente → conta como PENDENTE (não quitado), sem valor estimado.
+    expect(f.repasses).toEqual({ lido: true, vendasLiberadas: 1, vendasPendentes: 2, vendasSemInformacao: 1, liquidoConfirmado: 81.12, brutoConfirmado: 99.9, liquidoAReceber: 160.5, pendentesSemValor: 1 });
+    expect(f.liquidoCompleto).toBeNull();
+    const tudo = financeiroShopeeDoPeriodo([vendas[0]], [], rep);
+    expect(tudo.liquidoCompleto).toBeCloseTo(78.12, 2);
+    expect(financeiroShopeeDoPeriodo([], [], rep).liquidoCompleto).toBe(0);
   });
 
   it('rotas existentes servem a Shopee: status, lista, métricas e catálogo declarado; ML nunca chamado', async () => {
@@ -400,7 +478,11 @@ describe('leitura e indicadores', () => {
     const f = m.financeiro.porConta['alemmar-shopee'];
     expect(f.shopee.pedidos).toEqual({ vendas: 3, escrowFinal: 1, escrowProvisorio: 1, semEscrow: 1 });
     expect(f.shopee.liquidoFinal).toBeCloseTo(78.12, 2);
+    expect(f.shopee.repasses).toMatchObject({ lido: true, vendasLiberadas: 1, vendasPendentes: 1, vendasSemInformacao: 1, liquidoConfirmado: 78.12, liquidoAReceber: 160.5 });
+    // O conhecido da seleção recebe só o confirmado, nunca o a receber.
+    expect(m.financeiro.conhecido.liquido.valor).toBeCloseTo(78.12, 2);
     const nov = (await chamar(ordersHandler, { query: { resource: 'metrics', contas: 'alemmar-shopee', from: '2026-11-01', to: '2026-11-30' }, headers: auth() })).json();
+    // Novembro: a única venda (Z) foi liberada em duas linhas (70 − 2) → líquido fechado.
     expect(nov.periodo.faturamento.liquido).toBeCloseTo(68, 2);
     const cat = (await chamar(itemsHandler, { query: { resource: 'catalog', contas: 'alemmar-shopee' }, headers: auth() })).json();
     expect(cat.items).toEqual([]);

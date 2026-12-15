@@ -64,6 +64,7 @@ import { financeiroAmazonDoPeriodo, type FinanceiroAmazonDoPeriodo } from '../am
 import { lerColecao as lerColecaoShopee } from '../shopee/store.js';
 import { financeiroShopeeDoPeriodo, type FinanceiroShopeeDoPeriodo } from '../shopee/leitura.js';
 import type { EscrowShopee } from '../shopee/financeiro.js';
+import { lerRepasses, type RepasseLiberado, type RepassePendente } from '../shopee/repasses.js';
 
 /** Uma conta da seleção com o cache DELA. A rota monta; o serviço não conhece prefixo. */
 export interface ContaLida {
@@ -480,7 +481,7 @@ export interface BaseLida {
   /** Só conta Amazon: transações lançadas e o período lido do financeiro. */
   amazon?: { transacoes: TransacaoAmazon[]; cobertura: CoberturaFinanceira | null };
   /** Só conta Shopee: escrow por pedido. */
-  shopee?: { escrows: EscrowShopee[] };
+  shopee?: { escrows: EscrowShopee[]; repasses: { liberados: RepasseLiberado[]; pendentes: RepassePendente[]; lidos: boolean } };
 }
 
 export type LeituraBases =
@@ -508,7 +509,7 @@ export async function lerBases(lidas: readonly ContaLida[]): Promise<LeituraBase
     const amazon = l.conta.canal === 'amazon'
       ? { transacoes: await lerColecao<TransacaoAmazon>(l.cache, 'financeiro'), cobertura: await lerCoberturaFinanceira(l.cache) }
       : undefined;
-    const shopee = l.conta.canal === 'shopee' ? { escrows: await lerColecaoShopee<EscrowShopee>(l.cache, 'escrow') } : undefined;
+    const shopee = l.conta.canal === 'shopee' ? { escrows: await lerColecaoShopee<EscrowShopee>(l.cache, 'escrow'), repasses: await lerRepasses(l.cache) } : undefined;
     bases.push({ conta: l.conta, cache: l.cache, status, pedidos: marcar(pedidos, l.conta), envios: await lerMapaEnvios(l.cache), ...(amazon ? { amazon } : {}), ...(shopee ? { shopee } : {}) });
   }
   if (naoProntas.length) return { ok: false, code: 'not_ready', contasNaoProntas: naoProntas };
@@ -589,8 +590,9 @@ export function apurarSelecao(finPorConta: Record<string, FinanceiroDaConta>, br
     // Shopee: só o líquido (repasse do escrow FINAL) é conhecido; tarifas são
     // da Shopee e ficam no bloco `shopee`, fora dos subtotais de tarifa do ML.
     if (p.metodo === 'escrow_shopee') {
+      // Só o CONFIRMADO (repasse liberado) entra no conhecido; o "a receber" nunca.
       if (p.liquido !== null) somar(cL, p.liquido, p.bruto);
-      else if (p.shopee) somar(cL, p.shopee.liquidoFinal, p.shopee.brutoComEscrowFinal);
+      else if (p.shopee && p.shopee.repasses.liquidoConfirmado !== null) somar(cL, p.shopee.repasses.liquidoConfirmado, p.shopee.repasses.brutoConfirmado);
       continue;
     }
     if (p.cobertura) {
@@ -637,7 +639,7 @@ export function financeiroDaConta(b: BaseLida, periodo: PeriodoYmd): FinanceiroD
     const vendas = b.pedidos.filter(o => contaComoVenda(o.status) && o.date_created
       && Date.parse(o.date_created) >= iniMs && Date.parse(o.date_created) <= fimMs);
     const bruto = Math.round(vendas.reduce((s, o) => s + (o.paid_amount ?? 0), 0) * 100) / 100;
-    const shopee = financeiroShopeeDoPeriodo(vendas, b.shopee?.escrows ?? []);
+    const shopee = financeiroShopeeDoPeriodo(vendas, b.shopee?.escrows ?? [], b.shopee?.repasses);
     return {
       metodo: 'escrow_shopee', bruto, tarifaML: null, tarifaEnv: null, liquido: shopee.liquidoCompleto,
       cobertura: null, ressalvaReembolso: null, integralmenteValidado: shopee.liquidoCompleto !== null, shopee,
@@ -737,7 +739,7 @@ export function metricsDaSelecao(
         : metodo === 'transacoes_amazon'
           ? 'Amazon: faturamento pelos pedidos aprovados. Tarifa, frete e liquido nao sao estimados; o dinheiro que a Amazon lancou, e ate quando foi lido, esta em financeiro.porConta.<conta>.amazon.'
           : metodo === 'escrow_shopee'
-            ? 'Shopee: faturamento pelo valor dos produtos (preco com desconto do vendedor x quantidade) das vendas pagas. Liquido = repasse (escrow) informado pela Shopee por pedido, so quando todas as vendas do periodo tem escrow final; comissao, taxas, cupons, frete e reembolsos em financeiro.porConta.<conta>.shopee.'
+            ? 'Shopee: faturamento pelo valor dos produtos (preco com desconto do vendedor x quantidade) das vendas pagas. Liquido do periodo = repasse LIBERADO pela Shopee (Income Details), so quando todas as vendas do periodo ja foram liberadas. Confirmado, a receber (estimativa oficial da Shopee) e sem informacao ficam separados em financeiro.porConta.<conta>.shopee.repasses; comissao, taxas, cupons, frete e reembolsos (escrow) em financeiro.porConta.<conta>.shopee.'
             : 'Misto: contas com tabela propria entram com a estimativa da tabela delas; as demais, com tarifa e frete reais dos pedidos e envios'
               + (temAmazon ? '; a Amazon, so com o dinheiro lancado e o periodo lido, sem tarifa calculada' : '')
               + (temShopee ? '; a Shopee, com o repasse (escrow) informado por pedido' : '') + '. Ver financeiro.porConta.',
