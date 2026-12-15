@@ -28,6 +28,10 @@ import itemsHandler from '../api/items/[resource].js';
 import mlHandler from '../api/ml/[op].js';
 import chatHandler from '../api/chat.js';
 import { aplicarCenarioExpedicao, respostaExpedicao, type CenarioExpedicao } from './expedicao-simulada.js';
+import { CONFIG_TESTE, TRAVA_SHOPEE, SHOP_ID, criarShopeeSimulada, pedidoApi, escrowApi, type PedidoApi } from '../tests/shopee-simulada.js';
+import { lerConfigConta } from '../src/shopee/config.js';
+import { trocarCode, montarCadeia, K as KShopee } from '../src/shopee/auth.js';
+import { executarPassoShopee } from '../src/shopee/sync.service.js';
 
 const AQUI = dirname(fileURLToPath(import.meta.url));
 
@@ -233,7 +237,38 @@ async function semear(c: Cache, loja: Loja, tok: string, versao: number) {
 
 const FAIXA = `<div id="faixa-simulado" style="position:fixed;left:0;right:0;bottom:0;z-index:99999;background:#7a1f1f;color:#fff;font:600 13px/1.4 system-ui,sans-serif;padding:8px 16px;text-align:center;letter-spacing:.03em;border-top:2px solid #ffd27a">DADOS SIMULADOS &mdash; pr&eacute;via local. Pedidos, compradores, valores, tarifas e fretes s&atilde;o inventados. Nada aqui vem da Overwine nem da Degustar.</div>`;
 
-export interface OpcoesAmbiente { porta: number; faixa?: boolean; silencioso?: boolean; /** Cenário de envios próprios para a aba Expedição (prévia visual). */ expedicao?: boolean }
+export interface OpcoesAmbiente { porta: number; faixa?: boolean; silencioso?: boolean; /** Cenário de envios próprios para a aba Expedição (prévia visual). */ expedicao?: boolean; /** Loja Shopee simulada da Além Mar (conta alemmar-shopee). */ shopee?: boolean }
+
+export const SHP = 'alemmar-shopee';
+
+/**
+ * Loja Shopee SIMULADA: 40 pedidos nos últimos 30 dias, um a cada ~18 h, com
+ * os status que importam (concluído, enviado, a enviar, cancelado, não pago,
+ * em devolução) e repasse (escrow) nos concluídos e enviados. Valores inventados.
+ */
+export function pedidosShopeeSimulados(agoraS: number): { pedidos: PedidoApi[]; escrow: Record<string, Record<string, unknown>> } {
+  const pedidos: PedidoApi[] = [];
+  const escrow: Record<string, Record<string, unknown>> = {};
+  const ciclo = ['COMPLETED', 'COMPLETED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'READY_TO_SHIP', 'COMPLETED', 'CANCELLED', 'COMPLETED', 'UNPAID', 'TO_RETURN'];
+  for (let i = 0; i < 40; i++) {
+    const st = ciclo[i % ciclo.length];
+    const criado = agoraS - 3600 - i * 18 * 3600;
+    const sn = 'SHP' + String(900000 + i);
+    const qtd = 1 + (i % 3 === 0 ? 1 : 0);
+    pedidos.push(pedidoApi(sn, criado, st, [{ item_sku: i % 2 ? '21003' : '21004', model_quantity_purchased: qtd, model_discounted_price: i % 2 ? 189.9 : 99.9, model_original_price: i % 2 ? 229.9 : 120 }],
+      { fulfillment_flag: 'fulfilled_by_shopee', total_amount: (i % 2 ? 189.9 : 99.9) * qtd + 9.9 }));
+    if (['COMPLETED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'TO_RETURN'].includes(st)) {
+      const bruto = (i % 2 ? 189.9 : 99.9) * qtd;
+      const comissao = Math.round(bruto * 0.14 * 100) / 100, servico = Math.round(bruto * 0.06 * 100) / 100;
+      escrow[sn] = escrowApi({
+        order_discounted_price: bruto, commission_fee: comissao, service_fee: servico, seller_transaction_fee: 0,
+        escrow_amount: Math.round((bruto - comissao - servico - (st === 'TO_RETURN' ? bruto : 0)) * 100) / 100,
+        seller_return_refund: st === 'TO_RETURN' ? bruto : 0,
+      }, st === 'TO_RETURN' ? { return_order_sn_list: ['R' + sn] } : {});
+    }
+  }
+  return { pedidos, escrow };
+}
 
 export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   const origem = `http://127.0.0.1:${op.porta}`;
@@ -241,7 +276,8 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   setCacheForTests(cache);
   Object.assign(process.env, TEST_ENV, {
     ALLOWED_ORIGIN: origem, ML_WEBHOOK_SECRET: 'segredo-simulado-de-webhook-bem-longo',
-    MULTI_CONTA_ENABLED: 'true', CONTAS_ATIVAS: DG, ML_DEGUSTAR_USER_ID: UID_DG,
+    MULTI_CONTA_ENABLED: 'true', CONTAS_ATIVAS: op.shopee ? `${DG},${SHP}` : DG, ML_DEGUSTAR_USER_ID: UID_DG,
+    ...(op.shopee ? { ...CONFIG_TESTE, ...TRAVA_SHOPEE } : {}),
     // No ambiente SIMULADO a tarifa e apresentada, para o roteiro exercitar a
     // tela com valor e com cobertura parcial. Em producao o padrao e desligado.
     TARIFA_REAL_VALIDADA: process.env.E2E_TARIFA_VALIDADA === 'false' ? 'false' : 'true',
@@ -255,6 +291,24 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   const httpLog: RegistroHttp[] = [];
   const fetchReal = globalThis.fetch;
   instalarMercadoLivreSimulado(lojas, mlLog, fetchReal, cenario);
+
+  // Shopee simulada: autoriza a loja direto (sem o fluxo de navegador) e roda a
+  // sincronização até concluir, como a reconciliação faria.
+  if (op.shopee) {
+    const dados = pedidosShopeeSimulados(Math.floor(Date.now() / 1000));
+    const shp = criarShopeeSimulada({ pedidos: dados.pedidos, escrow: dados.escrow, loja: { shop_name: 'Overwine (simulada)', region: 'BR' } });
+    const antes = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      return /shopee/.test(new URL(url).hostname) ? shp.fetch(input, init) : antes(input, init);
+    }) as typeof fetch;
+    const conta = contaPorId(SHP)!;
+    const cs = cacheDaConta(cache, conta);
+    const cfg = lerConfigConta(conta);
+    const t = await trocarCode(cs, cfg, 'code-valido', SHOP_ID);
+    await cs.set(KShopee.cadeia, JSON.stringify(montarCadeia(t, { shopId: SHOP_ID, nome: 'Overwine (simulada)', regiao: 'BR' })));
+    for (let i = 0; i < 20; i++) { const r = await executarPassoShopee(cs, conta, { cargaInicialDias: 45 }); if (r.concluido) break; }
+  }
 
   const cacheDG = cacheDaConta(cache, contaPorId(DG)!);
   await semear(cache, lojas[TOK_OW], TOK_OW, 7);

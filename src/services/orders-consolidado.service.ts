@@ -61,6 +61,9 @@ import { contaComoVenda } from '../lib/status-venda.js';
 import { lerColecao } from '../amazon/store.js';
 import { lerCoberturaFinanceira, type CoberturaFinanceira, type TransacaoAmazon } from '../amazon/financeiro.js';
 import { financeiroAmazonDoPeriodo, type FinanceiroAmazonDoPeriodo } from '../amazon/leitura.js';
+import { lerColecao as lerColecaoShopee } from '../shopee/store.js';
+import { financeiroShopeeDoPeriodo, type FinanceiroShopeeDoPeriodo } from '../shopee/leitura.js';
+import type { EscrowShopee } from '../shopee/financeiro.js';
 
 /** Uma conta da seleção com o cache DELA. A rota monta; o serviço não conhece prefixo. */
 export interface ContaLida {
@@ -77,7 +80,7 @@ export function marcar(pedidos: readonly OrderSlim[], conta: Conta): PedidoMarca
 // ── Perfil financeiro ───────────────────────────────────────────────────────
 
 /** Como a tarifa e o frete de UMA conta foram obtidos no período. */
-export type MetodoFinanceiro = 'estimado_taxas_da_conta' | 'apurado_pedidos_envios' | 'transacoes_amazon';
+export type MetodoFinanceiro = 'estimado_taxas_da_conta' | 'apurado_pedidos_envios' | 'transacoes_amazon' | 'escrow_shopee';
 
 export interface FinanceiroDaConta {
   metodo: MetodoFinanceiro;
@@ -102,6 +105,13 @@ export interface FinanceiroDaConta {
    * ficam `null`: transação lançada não é faturamento e não fecha o período.
    */
   amazon?: FinanceiroAmazonDoPeriodo;
+  /**
+   * Só no método `escrow_shopee`: o repasse (escrow) de cada venda, que a
+   * Shopee informa por pedido, e a composição de comissão, taxas, cupons,
+   * frete e reembolso. `liquido` da conta só existe quando TODAS as vendas do
+   * período têm escrow final; tarifaML/tarifaEnv ficam `null` (não são do ML).
+   */
+  shopee?: FinanceiroShopeeDoPeriodo;
 }
 
 /** Um subtotal e quanto da receita bruta da seleção ele cobre. */
@@ -469,6 +479,8 @@ export interface BaseLida {
   envios: Map<string, EnvioInfo>;
   /** Só conta Amazon: transações lançadas e o período lido do financeiro. */
   amazon?: { transacoes: TransacaoAmazon[]; cobertura: CoberturaFinanceira | null };
+  /** Só conta Shopee: escrow por pedido. */
+  shopee?: { escrows: EscrowShopee[] };
 }
 
 export type LeituraBases =
@@ -496,7 +508,8 @@ export async function lerBases(lidas: readonly ContaLida[]): Promise<LeituraBase
     const amazon = l.conta.canal === 'amazon'
       ? { transacoes: await lerColecao<TransacaoAmazon>(l.cache, 'financeiro'), cobertura: await lerCoberturaFinanceira(l.cache) }
       : undefined;
-    bases.push({ conta: l.conta, cache: l.cache, status, pedidos: marcar(pedidos, l.conta), envios: await lerMapaEnvios(l.cache), ...(amazon ? { amazon } : {}) });
+    const shopee = l.conta.canal === 'shopee' ? { escrows: await lerColecaoShopee<EscrowShopee>(l.cache, 'escrow') } : undefined;
+    bases.push({ conta: l.conta, cache: l.cache, status, pedidos: marcar(pedidos, l.conta), envios: await lerMapaEnvios(l.cache), ...(amazon ? { amazon } : {}), ...(shopee ? { shopee } : {}) });
   }
   if (naoProntas.length) return { ok: false, code: 'not_ready', contasNaoProntas: naoProntas };
   return { ok: true, bases };
@@ -564,6 +577,7 @@ export function apurarSelecao(finPorConta: Record<string, FinanceiroDaConta>, br
   const metodo: MetodoFinanceiro | 'misto' = metodos.size === 1 ? partes[0].metodo : 'misto';
   const temEstimativa = metodos.has('estimado_taxas_da_conta');
   const temAmazon = metodos.has('transacoes_amazon');
+  const temShopee = metodos.has('escrow_shopee');
 
   const sub = (): SubtotalConhecido => ({ valor: 0, receitaCoberta: 0, fracaoReceita: 0 });
   const cT = sub(), cF = sub(), cL = sub();
@@ -572,6 +586,13 @@ export function apurarSelecao(finPorConta: Record<string, FinanceiroDaConta>, br
     // Amazon: nada de tarifa/frete/líquido conhecido no sentido do ML. A conta
     // entra no bruto (pelo faturamento) e em nenhum subtotal conhecido.
     if (p.metodo === 'transacoes_amazon') continue;
+    // Shopee: só o líquido (repasse do escrow FINAL) é conhecido; tarifas são
+    // da Shopee e ficam no bloco `shopee`, fora dos subtotais de tarifa do ML.
+    if (p.metodo === 'escrow_shopee') {
+      if (p.liquido !== null) somar(cL, p.liquido, p.bruto);
+      else if (p.shopee) somar(cL, p.shopee.liquidoFinal, p.shopee.brutoComEscrowFinal);
+      continue;
+    }
     if (p.cobertura) {
       somar(cT, p.cobertura.tarifaML.conhecida, p.cobertura.tarifaML.receitaCoberta);
       somar(cF, p.cobertura.frete.conhecida, p.cobertura.frete.receitaCoberta);
@@ -584,7 +605,7 @@ export function apurarSelecao(finPorConta: Record<string, FinanceiroDaConta>, br
   }
   for (const a of [cT, cF, cL]) a.fracaoReceita = bruto > 0 ? a.receitaCoberta / bruto : 1;
   return {
-    bruto, todas, metodo, temEstimativa, temAmazon,
+    bruto, todas, metodo, temEstimativa, temAmazon, temShopee,
     conhecido: {
       completo: partes.every(p => p.liquido !== null), metodo,
       tarifaValidada: partes.every(p => !p.cobertura || p.cobertura.tarifaML.validada),
@@ -609,6 +630,17 @@ export function financeiroDaConta(b: BaseLida, periodo: PeriodoYmd): FinanceiroD
       metodo: 'transacoes_amazon', bruto, tarifaML: null, tarifaEnv: null, liquido: null,
       cobertura: null, ressalvaReembolso: null, integralmenteValidado: false,
       amazon: financeiroAmazonDoPeriodo(vendas, b.amazon?.transacoes ?? [], b.amazon?.cobertura ?? null, { ini: ini ?? new Date(0), fim: fim ?? new Date(8.64e15) }),
+    };
+  }
+  if (b.conta.canal === 'shopee') {
+    const iniMs = ini?.getTime() ?? -Infinity, fimMs = fim?.getTime() ?? Infinity;
+    const vendas = b.pedidos.filter(o => contaComoVenda(o.status) && o.date_created
+      && Date.parse(o.date_created) >= iniMs && Date.parse(o.date_created) <= fimMs);
+    const bruto = Math.round(vendas.reduce((s, o) => s + (o.paid_amount ?? 0), 0) * 100) / 100;
+    const shopee = financeiroShopeeDoPeriodo(vendas, b.shopee?.escrows ?? []);
+    return {
+      metodo: 'escrow_shopee', bruto, tarifaML: null, tarifaEnv: null, liquido: shopee.liquidoCompleto,
+      cobertura: null, ressalvaReembolso: null, integralmenteValidado: shopee.liquidoCompleto !== null, shopee,
     };
   }
   if (contaTemFinanceiro(b.conta)) {
@@ -689,7 +721,7 @@ export function metricsDaSelecao(
   const ap = apurarSelecao(finPorConta, m.periodo.faturamento.bruto);
   financeiro.porConta = finPorConta;
   financeiro.conhecido = ap.conhecido;
-  const { bruto, todas, metodo, temEstimativa, temAmazon } = ap;
+  const { bruto, todas, metodo, temEstimativa, temAmazon, temShopee } = ap;
 
   const faturamento: FaturamentoComPerfil | FaturamentoSemPerfil = financeiro.disponivel
     ? m.periodo.faturamento
@@ -704,8 +736,11 @@ export function metricsDaSelecao(
         ? 'Tarifa de venda real de cada item (sale_fee x quantidade) e frete real pago pelo vendedor em cada envio. Sem percentuais.'
         : metodo === 'transacoes_amazon'
           ? 'Amazon: faturamento pelos pedidos aprovados. Tarifa, frete e liquido nao sao estimados; o dinheiro que a Amazon lancou, e ate quando foi lido, esta em financeiro.porConta.<conta>.amazon.'
-          : 'Misto: contas com tabela propria entram com a estimativa da tabela delas; as demais, com tarifa e frete reais dos pedidos e envios'
-            + (temAmazon ? '; a Amazon, so com o dinheiro lancado e o periodo lido, sem tarifa calculada' : '') + '. Ver financeiro.porConta.',
+          : metodo === 'escrow_shopee'
+            ? 'Shopee: faturamento pelo valor dos produtos (preco com desconto do vendedor x quantidade) das vendas pagas. Liquido = repasse (escrow) informado pela Shopee por pedido, so quando todas as vendas do periodo tem escrow final; comissao, taxas, cupons, frete e reembolsos em financeiro.porConta.<conta>.shopee.'
+            : 'Misto: contas com tabela propria entram com a estimativa da tabela delas; as demais, com tarifa e frete reais dos pedidos e envios'
+              + (temAmazon ? '; a Amazon, so com o dinheiro lancado e o periodo lido, sem tarifa calculada' : '')
+              + (temShopee ? '; a Shopee, com o repasse (escrow) informado por pedido' : '') + '. Ver financeiro.porConta.',
     };
 
   return {

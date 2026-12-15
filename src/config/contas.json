@@ -46,7 +46,8 @@
       "canalRotulo": "Shopee",
       "rotulo": "Além Mar · Shopee",
       "ativo": false,
-      "prefixo": "c:alemmar-shopee:"
+      "prefixo": "c:alemmar-shopee:",
+      "shopee": { "credenciaisEnv": "SHOPEE_ALEMMAR" }
     },
     {
       "id": "alemmar-loja",

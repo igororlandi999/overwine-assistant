@@ -1,0 +1,457 @@
+/**
+ * Integração Shopee (somente leitura) — tudo contra a Shopee SIMULADA
+ * (tests/shopee-simulada.ts). Nenhum teste chama a Shopee real; os números
+ * aqui são fictícios e servem para travar REGRAS, não para validar dados.
+ */
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createHmac } from 'node:crypto';
+import { FakeCache, TEST_ENV } from './fake-cache.js';
+import { setCacheForTests } from '../src/lib/cache/cache.js';
+import { resetEnvForTests } from '../src/config/env.js';
+import { createSession } from '../src/lib/session.js';
+import { contaPorId, descreverContas, resolverContaDeAcao, ContaInvalidaError, type Conta } from '../src/config/contas.js';
+import { cacheDaConta } from '../src/lib/cache/conta-cache.js';
+import { type OrdersManifest, writeChunk, publishManifest } from '../src/lib/orders-store.js';
+import type { OrderSlim } from '../src/services/orders.service.js';
+import { contaComoVenda, contaComoVendaShopee, STATUS_VENDA_SHOPEE } from '../src/lib/status-venda.js';
+import { STATUS_SHOPEE, CAMINHOS } from '../src/shopee/contrato.js';
+import { lerConfigApp, chaveAdminShopee, shopeeHabilitada } from '../src/shopee/config.js';
+import { assinar, baseAssinatura, classificarErro } from '../src/shopee/http.js';
+import { criarClienteShopee } from '../src/shopee/cliente.js';
+import { K as KT, obterAccessToken, parseCadeia } from '../src/shopee/auth.js';
+import { normalizarPedido } from '../src/shopee/pedidos.js';
+import { fila, normalizarEscrow } from '../src/shopee/financeiro.js';
+import { projetarPedido, financeiroShopeeDoPeriodo, valorDosProdutos } from '../src/shopee/leitura.js';
+import { lerColecao } from '../src/shopee/store.js';
+import { executarPassoShopee } from '../src/shopee/sync.service.js';
+import { ShopeeAutorizacaoError, ShopeeHttpError, ShopeeLimiteError } from '../src/shopee/erros.js';
+import {
+  CONFIG_TESTE, TRAVA_SHOPEE, PARTNER_KEY, PARTNER_ID, SHOP_ID, criarShopeeSimulada, pedidoApi, escrowApi, type CenarioShopee,
+} from './shopee-simulada.js';
+import authHandler from '../api/auth/[action].js';
+import syncHandler from '../api/admin/orders-sync.js';
+import ordersHandler from '../api/orders/[resource].js';
+import refreshHandler from '../api/orders/refresh.js';
+import itemsHandler from '../api/items/[resource].js';
+import mlHandler from '../api/ml/[op].js';
+
+const AGORA = Date.parse('2026-12-10T15:00:00.000Z');
+const S = (iso: string) => Math.floor(Date.parse(iso) / 1000);
+
+function mockReq(o: Partial<{ method: string; headers: Record<string, unknown>; query: Record<string, unknown>; body: unknown }> = {}) {
+  return { method: 'GET', headers: {}, query: {}, body: undefined, socket: { remoteAddress: '10.0.0.9' }, ...o } as any;
+}
+function mockRes() {
+  const r: any = { statusCode: 0, headers: {} as Record<string, string>, body: undefined };
+  r.status = (c: number) => { r.statusCode = c; return r; };
+  r.setHeader = (k: string, v: string) => { r.headers[k.toLowerCase()] = v; return r; };
+  r.send = (b: any) => { r.body = b; return r; };
+  r.end = () => r;
+  r.json = () => JSON.parse(r.body);
+  return r;
+}
+async function chamar(h: (req: any, res: any) => unknown, o: Parameters<typeof mockReq>[0]) { const r = mockRes(); await h(mockReq(o), r); return r; }
+
+let cache: FakeCache;
+let sessao: string;
+let conta: Conta;
+const fetchOriginal = globalThis.fetch;
+const auth = () => ({ authorization: `Bearer ${sessao}` });
+const adminShopee = () => ({ ...auth(), 'x-admin-key': CONFIG_TESTE.SHOPEE_ADMIN_KEY, 'content-type': 'application/json' });
+const adminSync = () => ({ 'x-admin-key': TEST_ENV.ADMIN_KEY, 'content-type': 'application/json' });
+const cc = () => cacheDaConta(cache, contaPorId('alemmar-shopee')!);
+
+function usarShopee(cen: CenarioShopee) {
+  const shp = criarShopeeSimulada(cen);
+  const ml: string[] = [];
+  globalThis.fetch = (async (input: any, init?: any) => {
+    const url = String(typeof input === 'string' ? input : input.url ?? input);
+    if (url.includes('mercadolibre.com') || url.includes('amazon')) { ml.push(url); throw new Error('ML/Amazon não podem ser chamados'); }
+    return shp.fetch(input, init);
+  }) as typeof fetch;
+  return Object.assign(shp, { ml });
+}
+
+const LIGAR = { ...TEST_ENV, ...CONFIG_TESTE, ...TRAVA_SHOPEE, MULTI_CONTA_ENABLED: 'true', CONTAS_ATIVAS: 'alemmar-shopee' };
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(AGORA);
+  cache = new FakeCache();
+  setCacheForTests(cache);
+  Object.assign(process.env, LIGAR);
+  resetEnvForTests();
+  conta = contaPorId('alemmar-shopee')!;
+  for (const m of ['info', 'warn', 'error'] as const) vi.spyOn(console, m).mockImplementation(() => {});
+  sessao = (await createSession(cache)).id;
+});
+afterEach(() => {
+  globalThis.fetch = fetchOriginal;
+  for (const k of [...Object.keys(CONFIG_TESTE), ...Object.keys(TRAVA_SHOPEE), 'MULTI_CONTA_ENABLED', 'CONTAS_ATIVAS', 'SHOPEE_HOST']) delete process.env[k];
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+/** Autoriza a loja pelo fluxo administrativo completo (iniciar → callback → confirmar). */
+async function autorizar(shp: ReturnType<typeof usarShopee>) {
+  const ini = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } });
+  expect(ini.statusCode, ini.body).toBe(200);
+  const url = new URL(ini.json().url);
+  const st = new URL(url.searchParams.get('redirect')!).searchParams.get('st')!;
+  const cb = await chamar(authHandler, { query: { action: 'shopee-callback', st, code: 'code-valido', shop_id: String(SHOP_ID) } });
+  expect(cb.statusCode).toBe(303);
+  const status = (await chamar(authHandler, { method: 'POST', query: { action: 'shopee-status' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } })).json();
+  expect(status.pendente).toBeTruthy();
+  const conf = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-confirmar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee', id: status.pendente.id, shop_id: String(SHOP_ID) } });
+  expect(conf.statusCode, conf.body).toBe(200);
+  return shp;
+}
+
+async function sincronizarAteConcluir() {
+  for (let i = 0; i < 10; i++) {
+    const r = await chamar(syncHandler, { method: 'POST', headers: adminSync(), body: { conta: 'alemmar-shopee' } });
+    expect(r.statusCode, r.body).toBe(200);
+    if (r.json().concluido) return r.json();
+  }
+  throw new Error('sincronização não concluiu');
+}
+
+// Cenário: dezembro de 2026, quatro status relevantes e um pedido multi-item.
+function cenario(): CenarioShopee {
+  return {
+    pedidos: [
+      pedidoApi('2612A', S('2026-12-02T13:00:00Z'), 'COMPLETED', [{}], { fulfillment_flag: 'fulfilled_by_shopee', total_amount: 109.8 }),
+      pedidoApi('2612B', S('2026-12-04T13:00:00Z'), 'SHIPPED', [{}, { item_id: 200, model_quantity_purchased: 2, model_discounted_price: 50, model_original_price: 60, item_sku: '21003' }]),
+      pedidoApi('2612C', S('2026-12-05T13:00:00Z'), 'CANCELLED', [{}], { cancel_by: 'buyer', cancel_reason: 'Need to change delivery address' }),
+      pedidoApi('2612D', S('2026-12-06T13:00:00Z'), 'UNPAID', [{}]),
+      pedidoApi('2612E', S('2026-12-07T13:00:00Z'), 'READY_TO_SHIP', [{}]),
+      pedidoApi('2511Z', S('2026-11-15T13:00:00Z'), 'COMPLETED', [{}]),
+    ],
+    escrow: {
+      '2612A': escrowApi({}),
+      '2612B': escrowApi({ escrow_amount: 160.5, order_discounted_price: 199.9 }),
+      '2511Z': escrowApi({ escrow_amount: 70, total_adjustment_amount: -2 }),
+    },
+  };
+}
+
+// ── Configuração e travas ──────────────────────────────────────────────────
+
+describe('configuração e travas', () => {
+  it('a conta nasce INATIVA: sem a trava, nada é selecionável nem sincroniza', () => {
+    delete process.env.SHOPEE_ALEMMAR_ENABLED;
+    expect(contaPorId('alemmar-shopee')!.ativo).toBe(false);
+    const pub = descreverContas().contas.find(c => c.id === 'alemmar-shopee')!;
+    expect(pub.selecionavel).toBe(false);
+    expect(() => resolverContaDeAcao('alemmar-shopee', { canais: ['ml', 'amazon', 'shopee'] })).toThrow(ContaInvalidaError);
+  });
+
+  it.each(['TRUE', ' true', '1', 'yes', ''])('trava com valor %j não liga', v => {
+    process.env.SHOPEE_ALEMMAR_ENABLED = v;
+    expect(shopeeHabilitada(contaPorId('alemmar-shopee')!)).toBe(false);
+  });
+
+  it('Degustar · Shopee nunca liga (sem bloco no registro), mesmo listada em CONTAS_ATIVAS', () => {
+    process.env.CONTAS_ATIVAS = 'alemmar-shopee,degustar-shopee';
+    expect(contaPorId('degustar-shopee')!.ativo).toBe(false);
+  });
+
+  it('ligada e configurada: selecionável; rotas de ML (proxy) continuam recusando a conta', () => {
+    expect(descreverContas().contas.find(c => c.id === 'alemmar-shopee')!.selecionavel).toBe(true);
+    expect(() => resolverContaDeAcao('alemmar-shopee')).toThrow(/conta_sem_suporte/);
+  });
+
+  it('falta de credencial cita só NOMES', () => {
+    delete process.env.SHOPEE_PARTNER_KEY;
+    expect(descreverContas().contas.find(c => c.id === 'alemmar-shopee')!.motivoIndisponivel).toBe('conta_sem_credencial');
+    expect(() => lerConfigApp()).toThrow(/SHOPEE_PARTNER_KEY/);
+    try { lerConfigApp(); } catch (e: any) { expect(e.message).not.toContain(PARTNER_KEY); }
+  });
+
+  it('host fora da lista e redirect fora do padrão são recusados', () => {
+    process.env.SHOPEE_HOST = 'evil.example.com';
+    expect(() => lerConfigApp()).toThrow(/SHOPEE_HOST/);
+    process.env.SHOPEE_HOST = 'openplatform.shopee.com.br';
+    expect(lerConfigApp().host).toBe('openplatform.shopee.com.br');
+    process.env.SHOPEE_REDIRECT_URL = 'http://overwine-assistant.vercel.app/api/auth/shopee-callback';
+    expect(() => lerConfigApp()).toThrow(/REDIRECT/);
+  });
+
+  it('chave admin: obrigatória, mínimo 32 e diferente da ADMIN_KEY', () => {
+    expect(chaveAdminShopee(TEST_ENV.ADMIN_KEY)).toBe(CONFIG_TESTE.SHOPEE_ADMIN_KEY);
+    process.env.SHOPEE_ADMIN_KEY = 'curta';
+    expect(() => chaveAdminShopee(TEST_ENV.ADMIN_KEY)).toThrow(/mínimo/);
+    process.env.SHOPEE_ADMIN_KEY = 'x'.repeat(40);
+    expect(() => chaveAdminShopee('x'.repeat(40))).toThrow(/diferente/);
+    delete process.env.SHOPEE_ADMIN_KEY;
+    expect(() => chaveAdminShopee(TEST_ENV.ADMIN_KEY)).toThrow(/ausente/);
+  });
+});
+
+// ── Regras de venda ────────────────────────────────────────────────────────
+
+describe('o que conta como venda', () => {
+  it('lista de permissão = STATUS_SHOPEE[*].venda; desconhecido fica fora', () => {
+    const doContrato = Object.entries(STATUS_SHOPEE).filter(([, v]) => v.venda).map(([k]) => `shopee:${k.toLowerCase()}`).sort();
+    expect([...STATUS_VENDA_SHOPEE].sort()).toEqual(doContrato);
+    for (const s of ['shopee:unpaid', 'shopee:in_cancel', 'shopee:cancelled', 'shopee:pending', 'shopee:desconhecido', 'shopee:novo_status']) expect(contaComoVenda(s)).toBe(false);
+    expect(contaComoVendaShopee('shopee:to_return')).toBe(true);
+  });
+  it('ML e Amazon não mudam', () => {
+    expect(contaComoVenda('paid')).toBe(true);
+    expect(contaComoVenda('cancelled')).toBe(false);
+    expect(contaComoVenda('amazon:pending')).toBe(true);
+    expect(contaComoVenda('shipped')).toBe(false); // status "solto" sem prefixo nunca vira venda Shopee
+  });
+});
+
+// ── Assinatura, cliente e tokens ───────────────────────────────────────────
+
+describe('assinatura e cliente', () => {
+  it('base de assinatura v2: pública e da loja', () => {
+    expect(baseAssinatura(1, '/api/v2/x', 100)).toBe('1/api/v2/x100');
+    expect(baseAssinatura(1, '/api/v2/x', 100, 'tok', 9)).toBe('1/api/v2/x100tok9');
+    expect(assinar('k', 'abc')).toBe(createHmac('sha256', 'k').update('abc').digest('hex'));
+  });
+
+  it('classificação de erros da Shopee', () => {
+    expect(classificarErro(200, 'invalid_acceess_token')).toBe('auth');
+    expect(classificarErro(429, 'error_too_many_request')).toBe('limite');
+    expect(classificarErro(200, 'error_permission')).toBe('permissao');
+    expect(classificarErro(200, 'error_param')).toBe('parametro');
+    expect(classificarErro(503, '')).toBe('indisponivel');
+  });
+
+  it('somente leitura: caminho fora da lista é recusado antes da rede', async () => {
+    const shp = usarShopee(cenario());
+    const cli = criarClienteShopee(cc(), { ...lerConfigApp(), shopId: SHOP_ID });
+    await expect(cli.get('/api/v2/product/update_price' as any)).rejects.toBeInstanceOf(ShopeeHttpError);
+    expect(shp.chamadas).toHaveLength(0);
+  });
+
+  it('access token vencido é renovado; o refresh é TROCADO e a cadeia antiga não volta', async () => {
+    const shp = await autorizar(usarShopee(cenario()));
+    const antes = parseCadeia(await cc().get(KT.cadeia))!;
+    vi.setSystemTime(AGORA + 4 * 3600_000);
+    const t = await obterAccessToken(cc(), { ...lerConfigApp(), shopId: SHOP_ID });
+    const depois = parseCadeia(await cc().get(KT.cadeia))!;
+    expect(t.token).toBe(shp.tokenAtual());
+    expect(depois.refresh).not.toBe(antes.refresh);
+    expect(depois.loja.shopId).toBe(SHOP_ID);
+  });
+
+  it('renovação recusada: marca a cadeia e para de chamar o endpoint de token', async () => {
+    const cen = cenario();
+    const shp = await autorizar(usarShopee(cen));
+    cen.recusarRefresh = true;
+    vi.setSystemTime(AGORA + 5 * 3600_000);
+    const cfg = { ...lerConfigApp(), shopId: SHOP_ID };
+    await expect(obterAccessToken(cc(), cfg)).rejects.toBeInstanceOf(ShopeeAutorizacaoError);
+    const n = shp.chamadas.length;
+    await expect(obterAccessToken(cc(), cfg)).rejects.toBeInstanceOf(ShopeeAutorizacaoError);
+    expect(shp.chamadas.length).toBe(n);
+  });
+
+  it('limite da Shopee: pausa gravada e a próxima chamada nem sai', async () => {
+    const cen = cenario();
+    const shp = await autorizar(usarShopee(cen));
+    cen.limite = 1;
+    const cli = criarClienteShopee(cc(), { ...lerConfigApp(), shopId: SHOP_ID });
+    await expect(cli.get(CAMINHOS.loja)).rejects.toBeInstanceOf(ShopeeLimiteError);
+    const n = shp.chamadas.length;
+    await expect(cli.get(CAMINHOS.loja)).rejects.toBeInstanceOf(ShopeeLimiteError);
+    expect(shp.chamadas.length).toBe(n);
+  });
+});
+
+// ── Autorização administrativa ─────────────────────────────────────────────
+
+describe('autorização da loja', () => {
+  it('sem chave admin, ou com a ADMIN_KEY dos workflows: 403', async () => {
+    const sem = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: { ...auth(), 'content-type': 'application/json' }, body: { conta: 'alemmar-shopee' } });
+    expect(sem.statusCode).toBe(403);
+    const legada = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: { ...auth(), 'x-admin-key': TEST_ENV.ADMIN_KEY, 'content-type': 'application/json' }, body: { conta: 'alemmar-shopee' } });
+    expect(legada.statusCode).toBe(403);
+  });
+
+  it('link: assinado, com redirect para o callback com state; nenhuma chamada à Shopee', async () => {
+    const shp = usarShopee(cenario());
+    const r = (await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } })).json();
+    const u = new URL(r.url);
+    expect(u.pathname).toBe('/api/v2/shop/auth_partner');
+    const ts = Number(u.searchParams.get('timestamp'));
+    expect(u.searchParams.get('sign')).toBe(createHmac('sha256', PARTNER_KEY).update(`${PARTNER_ID}/api/v2/shop/auth_partner${ts}`).digest('hex'));
+    expect(u.searchParams.get('redirect')).toMatch(/^https:\/\/overwine-assistant\.vercel\.app\/api\/auth\/shopee-callback\?st=[a-f0-9]{48}$/);
+    expect(r.url).not.toContain(PARTNER_KEY);
+    expect(shp.chamadas).toHaveLength(0);
+  });
+
+  it('loja diferente da esperada é recusada ANTES de trocar o code; nada é gravado', async () => {
+    const shp = usarShopee(cenario());
+    const r = (await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } })).json();
+    const st = new URL(new URL(r.url).searchParams.get('redirect')!).searchParams.get('st')!;
+    const cb = await chamar(authHandler, { query: { action: 'shopee-callback', st, code: 'code-valido', shop_id: '111' } });
+    expect(cb.statusCode).toBe(303);
+    const pag = await chamar(authHandler, { query: { action: 'shopee-callback', r: cb.headers.location.split('r=')[1] } });
+    expect(pag.statusCode).toBe(403);
+    expect(pag.body).not.toContain('code-valido');
+    expect(shp.chamadas).toHaveLength(0);
+    expect(await cc().get('shp:autorizacao_pendente')).toBeNull();
+  });
+
+  it('state usado duas vezes é inválido; confirmação exige mesma sessão e shop_id', async () => {
+    usarShopee(cenario());
+    const r = (await chamar(authHandler, { method: 'POST', query: { action: 'shopee-iniciar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } })).json();
+    const st = new URL(new URL(r.url).searchParams.get('redirect')!).searchParams.get('st')!;
+    await chamar(authHandler, { query: { action: 'shopee-callback', st, code: 'code-valido', shop_id: String(SHOP_ID) } });
+    const de_novo = await chamar(authHandler, { query: { action: 'shopee-callback', st, code: 'code-valido', shop_id: String(SHOP_ID) } });
+    const pag = await chamar(authHandler, { query: { action: 'shopee-callback', r: de_novo.headers.location.split('r=')[1] } });
+    expect(pag.statusCode).toBe(400);
+    const pend = (await chamar(authHandler, { method: 'POST', query: { action: 'shopee-status' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } })).json().pendente;
+    expect(pend.loja).toMatchObject({ shopId: SHOP_ID, regiao: 'BR' });
+    const outraSessao = (await createSession(cache)).id;
+    const c1 = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-confirmar' }, headers: { ...adminShopee(), authorization: `Bearer ${outraSessao}` }, body: { conta: 'alemmar-shopee', id: pend.id, shop_id: String(SHOP_ID) } });
+    expect(c1.statusCode).toBe(403);
+    const c2 = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-confirmar' }, headers: adminShopee(), body: { conta: 'alemmar-shopee', id: pend.id, shop_id: '1' } });
+    expect(c2.statusCode).toBe(409);
+    expect(await cc().get(KT.cadeia)).toBeNull();
+  });
+
+  it('nenhuma resposta administrativa expõe token', async () => {
+    const shp = await autorizar(usarShopee(cenario()));
+    const st = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-status' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } });
+    expect(st.body).not.toContain(shp.tokenAtual());
+    expect(st.body).not.toContain(shp.refreshAtual());
+    expect(st.json().ativa.loja.shopId).toBe(SHOP_ID);
+  });
+});
+
+// ── Sincronização, leitura e financeiro ────────────────────────────────────
+
+describe('sincronização', () => {
+  it('janelas de até 15 dias, nenhum dado pessoal gravado, nenhum pedido duplicado', async () => {
+    const shp = await autorizar(usarShopee(cenario()));
+    await sincronizarAteConcluir();
+    const pedidos = await lerColecao<any>(cc(), 'pedidos');
+    expect(pedidos.map(p => p.orderSn).sort()).toEqual(['2511Z', '2612A', '2612B', '2612C', '2612D', '2612E']);
+    const bruto = JSON.stringify([...cache.store.entries()]);
+    expect(bruto).not.toContain('comprador_ficticio');
+    expect(bruto).not.toContain('Rua Ficticia');
+    for (const c of shp.chamadas.filter(c => c.caminho === CAMINHOS.listaPedidos)) {
+      expect(Number(c.params.time_to) - Number(c.params.time_from)).toBeLessThanOrEqual(15 * 86400);
+    }
+    // Segunda rodada: lê de novo o que mudou e substitui, não duplica.
+    vi.setSystemTime(AGORA + 3600_000);
+    await sincronizarAteConcluir();
+    expect((await lerColecao<any>(cc(), 'pedidos')).length).toBe(6);
+    expect(shp.ml).toEqual([]);
+  });
+
+  it('escrow: só status elegíveis; final em COMPLETED; sem escrow não repete a cada passo', () => {
+    const p = (sn: string, status: string) => normalizarPedido(pedidoApi(sn, S('2026-12-01T00:00:00Z'), status, [{}]) as any, 'alemmar-shopee');
+    const ped = [p('A', 'COMPLETED'), p('B', 'UNPAID'), p('C', 'READY_TO_SHIP'), p('D', 'SHIPPED')];
+    expect(fila(ped, new Map(), AGORA).map(x => x.orderSn).sort()).toEqual(['A', 'D']);
+    const eA = normalizarEscrow('A', escrowApi({}), 'COMPLETED', new Date(AGORA));
+    expect(eA.final).toBe(true);
+    const eD = { ...normalizarEscrow('D', {}, 'SHIPPED', new Date(AGORA)), final: false };
+    expect(fila(ped, new Map([['A', eA], ['D', eD]]), AGORA + 3600_000).map(x => x.orderSn)).toEqual([]);
+    expect(fila(ped, new Map([['A', eA], ['D', eD]]), AGORA + 13 * 3600_000).map(x => x.orderSn)).toEqual(['D']);
+  });
+});
+
+describe('leitura e indicadores', () => {
+  it('projeção: status prefixado, bruto = preço com desconto × quantidade, Full preservado', () => {
+    const o = projetarPedido(normalizarPedido(cenario().pedidos[1] as any, 'alemmar-shopee'));
+    expect(o.status).toBe('shopee:shipped');
+    expect(o.paid_amount).toBeCloseTo(99.9 + 2 * 50, 2);
+    const full = projetarPedido(normalizarPedido(cenario().pedidos[0] as any, 'alemmar-shopee'));
+    expect(full.shipping!.logistic_type).toBe('shopee_full');
+    expect(valorDosProdutos(normalizarPedido({ ...cenario().pedidos[0], item_list: [{ item_id: 1, item_name: 'x', model_quantity_purchased: 1 } as any] } as any, 'c'))).toBeNull();
+  });
+
+  it('financeiro do período: líquido só com todo escrow final; composição de taxas', () => {
+    const vendas = [{ id: 'A', paid_amount: 99.9 }, { id: 'B', paid_amount: 199.9 }];
+    const eA = normalizarEscrow('A', escrowApi({}), 'COMPLETED', new Date(AGORA));
+    const eB = normalizarEscrow('B', escrowApi({ escrow_amount: 160.5 }), 'SHIPPED', new Date(AGORA));
+    const f = financeiroShopeeDoPeriodo(vendas, [eA, eB]);
+    expect(f.pedidos).toEqual({ vendas: 2, escrowFinal: 1, escrowProvisorio: 1, semEscrow: 0 });
+    expect(f.liquidoFinal).toBeCloseTo(78.12, 2);
+    expect(f.liquidoProvisorio).toBeCloseTo(160.5, 2);
+    expect(f.liquidoCompleto).toBeNull();
+    expect(f.custos.comissao).toBeCloseTo(27.98, 2);
+    expect(f.custos.freteVendedor).toBeCloseTo(0, 2); // 15 − 9,90 − 5,10
+    expect(f.bancadoPelaShopee.cupomShopee).toBeCloseTo(10, 2);
+    const so = financeiroShopeeDoPeriodo([vendas[0]], [eA]);
+    expect(so.liquidoCompleto).toBeCloseTo(78.12, 2);
+    const ajuste = financeiroShopeeDoPeriodo([{ id: 'Z', paid_amount: 99.9 }], [normalizarEscrow('Z', escrowApi({ escrow_amount: 70, total_adjustment_amount: -2 }), 'COMPLETED', new Date(AGORA))]);
+    expect(ajuste.liquidoCompleto).toBeCloseTo(68, 2);
+  });
+
+  it('rotas existentes servem a Shopee: status, lista, métricas e catálogo declarado; ML nunca chamado', async () => {
+    const shp = await autorizar(usarShopee(cenario()));
+    await sincronizarAteConcluir();
+    const st = (await chamar(ordersHandler, { query: { resource: 'status', alvo: 'ativos', contas: 'alemmar-shopee' }, headers: auth() })).json();
+    expect(st).toMatchObject({ conta: 'alemmar-shopee', canal: 'shopee', totalRegistros: 6 });
+    expect(st.shopee).toMatchObject({ autorizada: true, reautorizacaoNecessaria: false });
+    const m = (await chamar(ordersHandler, { query: { resource: 'metrics', contas: 'alemmar-shopee', from: '2026-12-01', to: '2026-12-31' }, headers: auth() })).json();
+    // Dez: A (99,90, COMPLETED) + B (199,90, SHIPPED) + E (99,90, READY_TO_SHIP). C cancelado e D não pago ficam fora.
+    expect(m.periodo.faturamento.bruto).toBeCloseTo(399.7, 2);
+    expect(m.periodo.faturamento).toMatchObject({ tarifaML: null, tarifaEnv: null, liquido: null, fonte: 'escrow_shopee' });
+    const f = m.financeiro.porConta['alemmar-shopee'];
+    expect(f.shopee.pedidos).toEqual({ vendas: 3, escrowFinal: 1, escrowProvisorio: 1, semEscrow: 1 });
+    expect(f.shopee.liquidoFinal).toBeCloseTo(78.12, 2);
+    const nov = (await chamar(ordersHandler, { query: { resource: 'metrics', contas: 'alemmar-shopee', from: '2026-11-01', to: '2026-11-30' }, headers: auth() })).json();
+    expect(nov.periodo.faturamento.liquido).toBeCloseTo(68, 2);
+    const cat = (await chamar(itemsHandler, { query: { resource: 'catalog', contas: 'alemmar-shopee' }, headers: auth() })).json();
+    expect(cat.items).toEqual([]);
+    expect(JSON.stringify(cat)).toContain('shopee_catalogo_nao_integrado');
+    const inv = await chamar(itemsHandler, { query: { resource: 'inventory', contas: 'alemmar-shopee' }, headers: auth() });
+    expect(inv.statusCode).toBe(400);
+    const proxy = await chamar(mlHandler, { query: { op: 'reputation', conta: 'alemmar-shopee' }, headers: auth() });
+    expect(proxy.statusCode).toBe(400);
+    expect(shp.ml).toEqual([]);
+  });
+
+  it('consolidado Overwine (ML) + Shopee: bruto é a soma; ML sozinho não muda', async () => {
+    const pedidosML: OrderSlim[] = [
+      { id: 1, status: 'paid', date_created: '2026-12-03T10:00:00.000-03:00', paid_amount: 100, total_amount: 100, order_items: [{ quantity: 1, unit_price: 100, item: { id: 'MLB1', title: 'Vinho ML', seller_sku: '21004', variation_id: null } }] },
+    ];
+    const k = await writeChunk(cache, 'ativos', 1, 0, pedidosML);
+    const man: OrdersManifest = { versao: 1, chunks: [k], totalRegistros: 1, newestDate: pedidosML[0].date_created, oldestDate: pedidosML[0].date_created, chunkSize: 500, updatedAt: new Date(AGORA).toISOString(), origem: 'full', chunkCounts: [1] };
+    await publishManifest(cache, 'ativos', man);
+    await cache.set('orders:sync:status:ativos', JSON.stringify({ ultimaVersao: 1, totalRegistros: 1, newestDate: man.newestDate, lastSyncAt: new Date(AGORA).toISOString(), lastResult: 'ok', emAndamento: false }));
+    const antes = (await chamar(ordersHandler, { query: { resource: 'metrics', from: '2026-12-01', to: '2026-12-31' }, headers: auth() })).json();
+    await autorizar(usarShopee(cenario()));
+    await sincronizarAteConcluir();
+    const depois = (await chamar(ordersHandler, { query: { resource: 'metrics', from: '2026-12-01', to: '2026-12-31' }, headers: auth() })).json();
+    expect(depois).toEqual(antes);
+    const cons = (await chamar(ordersHandler, { query: { resource: 'metrics', contas: 'overwine-ml,alemmar-shopee', from: '2026-12-01', to: '2026-12-31' }, headers: auth() })).json();
+    expect(cons.periodo.faturamento.bruto).toBeCloseTo(antes.periodo.faturamento.bruto + 399.7, 2);
+    expect(cons.financeiro.porConta['alemmar-shopee'].metodo).toBe('escrow_shopee');
+    const stc = (await chamar(ordersHandler, { query: { resource: 'status', alvo: 'ativos', contas: 'overwine-ml,alemmar-shopee' }, headers: auth() })).json();
+    expect(Object.keys(stc.shopee)).toEqual(['alemmar-shopee']);
+    expect(stc).not.toHaveProperty('amazon');
+  });
+
+  it('refresh da aba: passo curto; segundo pedido em menos de 2 min respeita o intervalo', async () => {
+    await autorizar(usarShopee(cenario()));
+    const r1 = (await chamar(refreshHandler, { method: 'POST', headers: { ...auth(), 'content-type': 'application/json' }, body: { conta: 'alemmar-shopee' } })).json();
+    expect(r1).toMatchObject({ canal: 'shopee', conta: 'alemmar-shopee' });
+    expect(['sincronizado', 'erro']).toContain(r1.acao);
+    const r2 = (await chamar(refreshHandler, { method: 'POST', headers: { ...auth(), 'content-type': 'application/json' }, body: { conta: 'alemmar-shopee' } })).json();
+    expect(r2.acao).toBe('intervalo_minimo');
+  });
+
+  it('autorização perdida: o passo para com motivo, e a leitura anterior continua servida', async () => {
+    const cen = cenario();
+    await autorizar(usarShopee(cen));
+    await sincronizarAteConcluir();
+    await cc().del(KT.cadeia);
+    vi.setSystemTime(AGORA + 3600_000); // há janela nova a ler: o passo precisa da Shopee
+    const r = await executarPassoShopee(cc(), conta);
+    expect(r).toMatchObject({ ok: false, motivo: 'autorizacao_invalida' });
+    const st = (await chamar(ordersHandler, { query: { resource: 'status', alvo: 'ativos', contas: 'alemmar-shopee' }, headers: auth() })).json();
+    expect(st.totalRegistros).toBe(6);
+    expect(st.shopee.reautorizacaoNecessaria).toBe(true);
+  });
+});

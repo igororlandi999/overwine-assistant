@@ -298,6 +298,15 @@ async function catalogoDaConta(
   // (src/amazon/leitura.ts) e só é LIDO aqui — esta rota nunca o reconstrói,
   // e nunca chama o Mercado Livre para uma conta Amazon. Velho é servido como
   // tal, com aviso; ausente é `not_ready`.
+  // Shopee: catálogo (anúncios/estoque) NÃO faz parte desta integração, que é
+  // de vendas. Responde vazio e declarado — nunca chama o Mercado Livre para
+  // uma conta Shopee, e a tela mostra "não integrado", não zero.
+  if (conta.canal === 'shopee') {
+    const agoraIso = new Date().toISOString();
+    const vazio: CatalogManifest = { versao: 0, chunks: [], chunkSize: 0, updatedAt: agoraIso, complete: true, counts: { total: 0, active: 0, paused: 0, closed: 0 } };
+    return ok({ ...montarResposta(vazio, [], 'snapshot', SOFT, HARD, ['shopee_catalogo_nao_integrado']), catalogoIntegrado: false });
+  }
+
   if (conta.canal === 'amazon') {
     let manAmz: CatalogManifest | null = null;
     try { manAmz = await readCatalogManifest(cache); } catch { manAmz = null; }
@@ -431,6 +440,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // a Amazon o estoque está no catálogo, separado em próprio e FBA.
     if (resource === 'inventory' && lidas.some(l => l.conta.canal === 'amazon')) {
       return json(res, 400, { error: 'recurso_indisponivel_no_canal', canal: 'amazon', usar: 'catalog' });
+    }
+    if (resource === 'inventory' && lidas.some(l => l.conta.canal === 'shopee')) {
+      return json(res, 400, { error: 'recurso_indisponivel_no_canal', canal: 'shopee' });
     }
     if (resource === 'inventory') return await responderInventario(req, res, lidas);
 

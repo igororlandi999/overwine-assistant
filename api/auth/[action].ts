@@ -15,6 +15,9 @@
  * depósitos) são despachadas para src/bling/rota.ts, que tem as próprias
  * regras de acesso; o comportamento de login/logout/session não muda.
  *
+ * Ações shopee-* (autorização administrativa da loja Shopee) são despachadas
+ * para src/shopee/rota.ts, com regras próprias (SHOPEE_ADMIN_KEY).
+ *
  * Brute force: 5 tentativas/min por IP + bloqueio de 15 min após 10 senhas
  * erradas na última hora. Logs com IP mascarado e sem a senha.
  */
@@ -24,6 +27,7 @@ import { getCache } from '../../src/lib/cache/cache.js';
 import { createSession, validateSession, destroySession } from '../../src/lib/session.js';
 import { applyCors, safeEquals, rateLimitOk, readBearer, clientIp, maskIp, json } from '../../src/lib/http.js';
 import { ehAcaoBling, tratarAcaoBling } from '../../src/bling/rota.js';
+import { ehAcaoShopee, tratarAcaoShopee } from '../../src/shopee/rota.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (applyCors(req, res)) return;
@@ -31,6 +35,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const action = String(req.query.action || '');
   const cache = getCache();
   if (ehAcaoBling(action)) return tratarAcaoBling(req, res, action, cache);
+  if (ehAcaoShopee(action)) return tratarAcaoShopee(req, res, action, cache);
   const ip = clientIp(req);
 
   try {

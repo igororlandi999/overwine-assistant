@@ -64,6 +64,13 @@ jobs:
           - nome: oficial · degustar-ml
             url: https://overwine-assistant.vercel.app/api/admin/orders-sync
             conta: degustar-ml
+          # Shopee da Além Mar: enquanto a conta não estiver ativa, o backend
+          # responde 400 conta_inativa e o passo é PULADO (regra abaixo). Ativa,
+          # a reconciliação também mantém o refresh token da Shopee vivo (ele
+          # vale 30 dias e é renovado a cada access token de 4 h).
+          - nome: oficial · alemmar-shopee
+            url: https://overwine-assistant.vercel.app/api/admin/orders-sync
+            conta: alemmar-shopee
 
     steps:
       - name: Validar configuração
