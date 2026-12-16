@@ -59,6 +59,7 @@ import { applyCors, rateLimitOk, readBearer, json } from '../../src/lib/http.js'
 import type { Alvo } from '../../src/lib/orders-store.js';
 import { getReadStatus, getPage } from '../../src/services/orders-read.service.js';
 import { estadoAtualizacaoAmazon } from '../../src/amazon/refresh.js';
+import { estadoAtualizacaoShopee } from '../../src/shopee/refresh.js';
 import { readSnapshot } from '../../src/lib/orders-store.js';
 import { montarMetrics, resolverPeriodo } from '../../src/services/orders-metrics.service.js';
 import { lerManifesto, lerMapaEnvios } from '../../src/lib/shipping-store.js';
@@ -128,10 +129,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         notificacoesHabilitadas: Boolean(getEnv().ML_WEBHOOK_SECRET), diagnostico,
       });
       const amz = lidas.filter(l => l.conta.canal === 'amazon');
-      if (!amz.length) return json(res, 200, st);
+      const shp = lidas.filter(l => l.conta.canal === 'shopee');
+      if (!amz.length && !shp.length) return json(res, 200, st);
       const amazon: Record<string, unknown> = {};
       for (const l of amz) amazon[l.conta.id] = await estadoAtualizacaoAmazon(l.cache);
-      return json(res, 200, { ...st, amazon });
+      const shopee: Record<string, unknown> = {};
+      for (const l of shp) shopee[l.conta.id] = await estadoAtualizacaoShopee(l.cache);
+      return json(res, 200, { ...st, ...(amz.length ? { amazon } : {}), ...(shp.length ? { shopee } : {}) });
     }
     if (varias && resource === 'logistics') {
       return json(res, 200, await logisticaDaSelecao(lidas));
@@ -174,10 +178,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       // milhares de pedidos — a decisão sai de `versao`.
       const status = await getReadStatus(cacheDados, alvo, {
         // O webhook é do Mercado Livre: a Amazon não tem notificação por HTTP.
-        notificacoesHabilitadas: conta.canal === 'amazon' ? false : Boolean(getEnv().ML_WEBHOOK_SECRET),
+        notificacoesHabilitadas: conta.canal === 'amazon' || conta.canal === 'shopee' ? false : Boolean(getEnv().ML_WEBHOOK_SECRET),
         diagnostico,
       });
       if (conta.canal === 'amazon') return json(res, 200, { ...status, conta: conta.id, canal: 'amazon', amazon: await estadoAtualizacaoAmazon(cacheDados) });
+      if (conta.canal === 'shopee') return json(res, 200, { ...status, conta: conta.id, canal: 'shopee', shopee: await estadoAtualizacaoShopee(cacheDados) });
       return json(res, 200, { ...status, conta: conta.id });
     }
 

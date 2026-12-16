@@ -48,6 +48,7 @@ import { applyCors, rateLimitOk, readBearer, json } from '../../src/lib/http.js'
 import { criarFetchOrdersPage } from '../../src/lib/ml-orders.js';
 import { refrescarSeVelho } from '../../src/services/orders-refresh.service.js';
 import { refrescarAmazon } from '../../src/amazon/refresh.js';
+import { refrescarShopee } from '../../src/shopee/refresh.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (applyCors(req, res)) return; // OPTIONS encerra aqui (204)
@@ -73,7 +74,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     let conta;
     try {
       const corpo = (req.body && typeof req.body === 'object') ? (req.body as { conta?: unknown }) : {};
-      conta = resolverContaDeAcao(corpo.conta ?? req.query.conta, { canais: ['ml', 'amazon'] });
+      conta = resolverContaDeAcao(corpo.conta ?? req.query.conta, { canais: ['ml', 'amazon', 'shopee'] });
     } catch (e) {
       if (e instanceof ContaInvalidaError) return json(res, 400, erroContaParaHttp(e));
       throw e;
@@ -85,6 +86,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const ra = await refrescarAmazon(cacheDados, conta);
       console.info(`[orders-refresh] conta=${conta.id} acao=${ra.acao} sessao=${sess.id.slice(0, 8)}`);
       return json(res, 200, { ok: ra.acao !== 'erro', ...ra, conta: conta.id, canal: 'amazon' });
+    }
+
+    // Shopee: passo curto próprio (pedidos + escrow). Ver src/shopee/refresh.ts.
+    if (conta.canal === 'shopee') {
+      const rs = await refrescarShopee(cacheDados, conta);
+      console.info(`[orders-refresh] conta=${conta.id} acao=${rs.acao} sessao=${sess.id.slice(0, 8)}`);
+      return json(res, 200, { ok: rs.acao !== 'erro', ...rs, conta: conta.id, canal: 'shopee' });
     }
 
     const r = await refrescarSeVelho(cacheDados, criarFetchOrdersPage(cacheDados, mlUserIdDaConta(conta)));

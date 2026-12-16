@@ -71,12 +71,33 @@ export function contaComoVendaAmazon(status: string | null | undefined): boolean
 }
 
 /**
+ * SHOPEE — LISTA DE PERMISSÃO própria (proposta em 15/12/2026, a revisar pelo
+ * proprietário; ver src/shopee/leitura.ts). Entram os status com pagamento
+ * confirmado: a enviar, processado, reenvio, enviado, entregue a confirmar,
+ * concluído e em devolução. Ficam fora não pago, pendente, cancelamento
+ * solicitado, cancelado e qualquer status desconhecido. Os pedidos chegam
+ * com status prefixado (`shopee:`), então a regra nunca alcança ML ou Amazon.
+ * Espelho de STATUS_SHOPEE[...].venda em src/shopee/contrato.ts (teste garante).
+ */
+export const PREFIXO_STATUS_SHOPEE = 'shopee:';
+export const STATUS_VENDA_SHOPEE: ReadonlySet<string> = new Set([
+  'shopee:ready_to_ship', 'shopee:processed', 'shopee:retry_ship', 'shopee:shipped',
+  'shopee:to_confirm_receive', 'shopee:completed', 'shopee:to_return',
+]);
+export const STATUS_CANCELADO_SHOPEE = 'shopee:cancelled';
+
+export function contaComoVendaShopee(status: string | null | undefined): boolean {
+  return typeof status === 'string' && STATUS_VENDA_SHOPEE.has(status);
+}
+
+/**
  * Único predicado de status do sistema. Use SEMPRE isto — nunca compare
  * `status` com string solta. Mercado Livre: lista de permissão (STATUS_VENDA).
  * Amazon: tudo menos cancelado (contaComoVendaAmazon).
+ * Shopee: lista de permissão própria (contaComoVendaShopee).
  */
 export function contaComoVenda(status: string | null | undefined): boolean {
-  return typeof status === 'string' && (STATUS_VENDA.has(status) || contaComoVendaAmazon(status));
+  return typeof status === 'string' && (STATUS_VENDA.has(status) || contaComoVendaAmazon(status) || contaComoVendaShopee(status));
 }
 
 /**

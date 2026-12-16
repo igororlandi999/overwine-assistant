@@ -552,6 +552,48 @@ No catálogo, cada SKU vira até duas linhas: `<sku>` (estoque próprio, usado t
 - agendador confiável;
 - ativação.
 
+### Shopee da Além Mar (`alemmar-shopee`)
+
+Integração **somente leitura** com a Shopee Open Platform v2 (`src/shopee/`),
+pelo app "Overwine Dashboard" (categoria Seller In House System) da conta de
+desenvolvedor da Além Mar. Não toca em autorizações de outros apps da loja
+(ex.: Control). O cliente HTTP só aceita quatro caminhos de leitura
+(`CAMINHOS_LEITURA`): `shop/get_shop_info`, `order/get_order_list`,
+`order/get_order_detail` e `payment/get_escrow_detail`.
+
+**Ligar** (tudo na Vercel, nada no código): `SHOPEE_PARTNER_ID`,
+`SHOPEE_PARTNER_KEY`, `SHOPEE_REDIRECT_URL`, `SHOPEE_ADMIN_KEY`,
+`SHOPEE_ALEMMAR_SHOP_ID`, `SHOPEE_ALEMMAR_ENABLED=true` e `alemmar-shopee` em
+`CONTAS_ATIVAS` (com `MULTI_CONTA_ENABLED=true`). Sem a trava, a conta não
+existe para nenhuma rota.
+
+**Autorizar a loja** (sessão do dashboard + `X-Admin-Key: $SHOPEE_ADMIN_KEY`):
+1. `POST /api/auth/shopee-iniciar {"conta":"alemmar-shopee"}` → link;
+2. abrir o link logado no Seller Center da Overwine e autorizar;
+3. `POST /api/auth/shopee-status {"conta":"alemmar-shopee"}` → `pendente.id`;
+4. `POST /api/auth/shopee-confirmar {"conta":"alemmar-shopee","id":"...","shop_id":"..."}`.
+Loja diferente de `SHOPEE_ALEMMAR_SHOP_ID` é recusada antes de trocar o code.
+
+**Sincronizar**: `POST /api/admin/orders-sync {"conta":"alemmar-shopee"}`
+(`X-Admin-Key: $ADMIN_KEY`; `"acao":"estado"` só lê a saúde). Para a carga
+inicial sem a ADMIN_KEY geral: `POST /api/auth/shopee-sincronizar
+{"conta":"alemmar-shopee"}` com a sessão do dashboard + `X-Admin-Key:
+$SHOPEE_ADMIN_KEY` (só a Shopee; vale com a conta fora de `CONTAS_ATIVAS`;
+exige a trava). Pedidos por
+`update_time` em janelas de 15 dias (carga inicial de 365 dias), mesclados
+por `order_sn` (sem duplicidade); escrow por pedido, final em COMPLETED/
+CANCELLED. Nenhum dado pessoal do comprador é pedido nem gravado.
+
+**Regras (diferentes do ML e da Amazon)**: venda = lista de permissão
+`STATUS_VENDA_SHOPEE` (pagos: a enviar, processado, reenvio, enviado, entregue,
+concluído, em devolução); bruto = preço com desconto do vendedor × quantidade
+(sem frete, cupom e moedas); líquido = `escrow_amount` + ajustes, só quando
+todas as vendas do período têm escrow final (método `escrow_shopee`).
+Catálogo e estoque da Shopee **não** fazem parte desta etapa
+(`shopee_catalogo_nao_integrado`).
+
+Testes: `tests/shopee.test.ts` contra a Shopee simulada (`tests/shopee-simulada.ts`).
+
 ### Etapa 4 — seletores e consolidação das contas
 
 `GET /api/orders/contas` devolve o que o seletor do dashboard pode oferecer:

@@ -28,6 +28,7 @@
  */
 import registro from './contas.json' with { type: 'json' };
 import { amazonHabilitada, variaveisAusentes } from '../amazon/credenciais.js';
+import { shopeeHabilitada, variaveisAusentes as variaveisAusentesShopee } from '../shopee/config.js';
 
 export type Canal = 'ml' | 'amazon' | 'shopee' | 'loja';
 
@@ -54,6 +55,8 @@ export interface Conta {
   perfilFinanceiro?: string | null;
   ml?: { userIdEnv: string };
   amazon?: { marketplaceId: string; credenciaisEnv: string };
+  /** Shopee: base das variáveis da conta (<BASE>_ENABLED, <BASE>_SHOP_ID). Ver src/shopee/config.ts. */
+  shopee?: { credenciaisEnv: string };
 }
 
 export type MotivoContaInvalida =
@@ -105,6 +108,8 @@ function comAtivacao(c: Conta): Conta {
   // <BASE>_ENABLED=true (ex.: AMZ_ALEMMAR_ENABLED). Sem ela a conta é INATIVA
   // em todas as rotas, listas e no seletor, qualquer que seja o resto.
   if (c.canal === 'amazon' && !amazonHabilitada(c)) return c.ativo ? { ...c, ativo: false } : c;
+  // Shopee: mesma regra, com a trava <BASE>_ENABLED (ex.: SHOPEE_ALEMMAR_ENABLED).
+  if (c.canal === 'shopee' && !shopeeHabilitada(c)) return c.ativo ? { ...c, ativo: false } : c;
   return c.ativo || !ativasPorAmbiente().has(c.id) ? c : { ...c, ativo: true };
 }
 /** Visão atual (JSON + ambiente). Recalculada a cada chamada: o ambiente pode mudar nos testes. */
@@ -184,6 +189,11 @@ export function validarContaParaUso(c: Conta): Conta {
     if (variaveisAusentes(c).length) throw new ContaInvalidaError('conta_sem_credencial', c.id);
     return c;
   }
+  // Shopee: leitura pela camada src/shopee/leitura.ts. Exige o app e o shop_id configurados.
+  if (c.canal === 'shopee') {
+    if (variaveisAusentesShopee(c).length) throw new ContaInvalidaError('conta_sem_credencial', c.id);
+    return c;
+  }
   if (c.canal !== 'ml') throw new ContaInvalidaError('conta_sem_suporte', c.id);
   if (!c.ml || !process.env[c.ml.userIdEnv]) throw new ContaInvalidaError('conta_sem_credencial', c.id);
   return c;
@@ -245,6 +255,11 @@ export function resolverContaDeAcao(param: unknown, opts: { preparacao?: boolean
     if (!(opts.canais ?? ['ml']).includes('amazon')) throw new ContaInvalidaError('conta_sem_suporte', amazon.id);
     return validarAmazonParaAcao(amazon, opts.preparacao === true);
   }
+  if (amazon?.canal === 'shopee') {
+    // Só rotas que declaram o canal (sincronização de admin e refresh do dashboard).
+    if (!(opts.canais ?? ['ml']).includes('shopee')) throw new ContaInvalidaError('conta_sem_suporte', amazon.id);
+    return validarShopeeParaAcao(amazon, opts.preparacao === true);
+  }
   if (!opts.preparacao) return validarUma(ids[0]);
   const c = contaPorId(ids[0]);
   if (!c) throw new ContaInvalidaError('conta_invalida', ids[0]);
@@ -267,6 +282,15 @@ function validarAmazonParaAcao(c: Conta, preparacao: boolean): Conta {
   if (!preparacao && !c.ativo) throw new ContaInvalidaError('conta_inativa', c.id);
   if (!multiContaHabilitada()) throw new ContaInvalidaError('conta_nao_habilitada', c.id);
   if (variaveisAusentes(c).length) throw new ContaInvalidaError('conta_sem_credencial', c.id);
+  return c;
+}
+
+/** Conta Shopee numa AÇÃO: trava, ativa (ou preparação), flag multi-conta e configuração completa. */
+function validarShopeeParaAcao(c: Conta, preparacao: boolean): Conta {
+  if (!shopeeHabilitada(c)) throw new ContaInvalidaError('conta_inativa', c.id);
+  if (!preparacao && !c.ativo) throw new ContaInvalidaError('conta_inativa', c.id);
+  if (!multiContaHabilitada()) throw new ContaInvalidaError('conta_nao_habilitada', c.id);
+  if (variaveisAusentesShopee(c).length) throw new ContaInvalidaError('conta_sem_credencial', c.id);
   return c;
 }
 

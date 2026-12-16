@@ -10,7 +10,7 @@
  * servidor para revisão visual).
  */
 import http from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FakeCache, TEST_ENV } from '../tests/fake-cache.js';
@@ -28,6 +28,10 @@ import itemsHandler from '../api/items/[resource].js';
 import mlHandler from '../api/ml/[op].js';
 import chatHandler from '../api/chat.js';
 import { aplicarCenarioExpedicao, respostaExpedicao, type CenarioExpedicao } from './expedicao-simulada.js';
+import { CONFIG_TESTE, TRAVA_SHOPEE, SHOP_ID, criarShopeeSimulada, pedidoApi, escrowApi, type PedidoApi } from '../tests/shopee-simulada.js';
+import { lerConfigConta } from '../src/shopee/config.js';
+import { trocarCode, montarCadeia, K as KShopee } from '../src/shopee/auth.js';
+import { executarPassoShopee } from '../src/shopee/sync.service.js';
 
 const AQUI = dirname(fileURLToPath(import.meta.url));
 
@@ -233,7 +237,44 @@ async function semear(c: Cache, loja: Loja, tok: string, versao: number) {
 
 const FAIXA = `<div id="faixa-simulado" style="position:fixed;left:0;right:0;bottom:0;z-index:99999;background:#7a1f1f;color:#fff;font:600 13px/1.4 system-ui,sans-serif;padding:8px 16px;text-align:center;letter-spacing:.03em;border-top:2px solid #ffd27a">DADOS SIMULADOS &mdash; pr&eacute;via local. Pedidos, compradores, valores, tarifas e fretes s&atilde;o inventados. Nada aqui vem da Overwine nem da Degustar.</div>`;
 
-export interface OpcoesAmbiente { porta: number; faixa?: boolean; silencioso?: boolean; /** Cenário de envios próprios para a aba Expedição (prévia visual). */ expedicao?: boolean }
+export interface OpcoesAmbiente { porta: number; faixa?: boolean; silencioso?: boolean; /** Cenário de envios próprios para a aba Expedição (prévia visual). */ expedicao?: boolean; /** Loja Shopee simulada da Além Mar (conta alemmar-shopee). */ shopee?: boolean }
+
+export const SHP = 'alemmar-shopee';
+
+/**
+ * Loja Shopee SIMULADA: 40 pedidos nos últimos 30 dias, um a cada ~18 h, com
+ * os status que importam (concluído, enviado, a enviar, cancelado, não pago,
+ * em devolução) e repasse (escrow) nos concluídos e enviados. Valores inventados.
+ */
+export function pedidosShopeeSimulados(agoraS: number): { pedidos: PedidoApi[]; escrow: Record<string, Record<string, unknown>>; liberados: Array<{ order_sn: string; released_amount: number; actual_payout_time: number }>; pendentes: Array<{ order_sn: string; estimated_escrow_amount: number | null; estimated_payout_time?: number }> } {
+  const pedidos: PedidoApi[] = [];
+  const escrow: Record<string, Record<string, unknown>> = {};
+  const liberados: Array<{ order_sn: string; released_amount: number; actual_payout_time: number }> = [];
+  const pendentes: Array<{ order_sn: string; estimated_escrow_amount: number | null; estimated_payout_time?: number }> = [];
+  const ciclo = ['COMPLETED', 'COMPLETED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'READY_TO_SHIP', 'COMPLETED', 'CANCELLED', 'COMPLETED', 'UNPAID', 'TO_RETURN'];
+  for (let i = 0; i < 40; i++) {
+    const st = ciclo[i % ciclo.length];
+    const criado = agoraS - 3600 - i * 18 * 3600;
+    const sn = 'SHP' + String(900000 + i);
+    const qtd = 1 + (i % 3 === 0 ? 1 : 0);
+    pedidos.push(pedidoApi(sn, criado, st, [{ item_sku: i % 2 ? '21003' : '21004', model_quantity_purchased: qtd, model_discounted_price: i % 2 ? 189.9 : 99.9, model_original_price: i % 2 ? 229.9 : 120 }],
+      { fulfillment_flag: 'fulfilled_by_shopee', total_amount: (i % 2 ? 189.9 : 99.9) * qtd + 9.9 }));
+    if (['COMPLETED', 'SHIPPED', 'TO_CONFIRM_RECEIVE', 'TO_RETURN'].includes(st)) {
+      const bruto = (i % 2 ? 189.9 : 99.9) * qtd;
+      const comissao = Math.round(bruto * 0.14 * 100) / 100, servico = Math.round(bruto * 0.06 * 100) / 100;
+      escrow[sn] = escrowApi({
+        order_discounted_price: bruto, commission_fee: comissao, service_fee: servico, seller_transaction_fee: 0,
+        escrow_amount: Math.round((bruto - comissao - servico - (st === 'TO_RETURN' ? bruto : 0)) * 100) / 100,
+        seller_return_refund: st === 'TO_RETURN' ? bruto : 0,
+      }, st === 'TO_RETURN' ? { return_order_sn_list: ['R' + sn] } : {});
+      const repasse = Math.round((bruto - comissao - servico - (st === 'TO_RETURN' ? bruto : 0)) * 100) / 100;
+      // Concluído há mais de 2 dias: liberado. Os demais: pendentes, com a estimativa da Shopee.
+      if (st === 'COMPLETED' && criado < agoraS - 2 * 86400) liberados.push({ order_sn: sn, released_amount: repasse, actual_payout_time: criado + 2 * 86400 });
+      else pendentes.push({ order_sn: sn, estimated_escrow_amount: repasse, estimated_payout_time: agoraS + 5 * 86400 });
+    }
+  }
+  return { pedidos, escrow, liberados, pendentes };
+}
 
 export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   const origem = `http://127.0.0.1:${op.porta}`;
@@ -241,11 +282,25 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   setCacheForTests(cache);
   Object.assign(process.env, TEST_ENV, {
     ALLOWED_ORIGIN: origem, ML_WEBHOOK_SECRET: 'segredo-simulado-de-webhook-bem-longo',
-    MULTI_CONTA_ENABLED: 'true', CONTAS_ATIVAS: DG, ML_DEGUSTAR_USER_ID: UID_DG,
+    MULTI_CONTA_ENABLED: 'true', CONTAS_ATIVAS: op.shopee ? `${DG},${SHP}` : DG, ML_DEGUSTAR_USER_ID: UID_DG,
+    ...(op.shopee ? { ...CONFIG_TESTE, ...TRAVA_SHOPEE } : {}),
     // No ambiente SIMULADO a tarifa e apresentada, para o roteiro exercitar a
     // tela com valor e com cobertura parcial. Em producao o padrao e desligado.
     TARIFA_REAL_VALIDADA: process.env.E2E_TARIFA_VALIDADA === 'false' ? 'false' : 'true',
   });
+  // Prévia com a loja de TESTE do sandbox v2 (rede real): credenciais e tokens
+  // vêm de arquivos locais indicados por variável de ambiente, nunca do Git.
+  const sandboxEnv = op.shopee ? process.env.PREVIA_SHOPEE_SANDBOX_ENV : undefined;
+  const sandboxTok = op.shopee ? process.env.PREVIA_SHOPEE_SANDBOX_TOKENS : undefined;
+  const sandbox = !!(sandboxEnv && sandboxTok);
+  if (sandbox) {
+    const kv = Object.fromEntries(readFileSync(sandboxEnv!, 'utf8').split(/\r?\n/).filter(l => /^\w+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')).trim(), l.slice(l.indexOf('=') + 1).trim()]));
+    const tok = JSON.parse(readFileSync(sandboxTok!, 'utf8'));
+    Object.assign(process.env, {
+      SHOPEE_PARTNER_ID: kv.SHOPEE_PARTNER_ID, SHOPEE_PARTNER_KEY: kv.SHOPEE_PARTNER_KEY,
+      SHOPEE_HOST: 'openplatform.sandbox.test-stable.shopee.sg', SHOPEE_ALEMMAR_SHOP_ID: String(tok.shop_id),
+    });
+  }
   resetEnvForTests();
   if (op.silencioso) { console.info = () => {}; }
 
@@ -255,6 +310,41 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
   const httpLog: RegistroHttp[] = [];
   const fetchReal = globalThis.fetch;
   instalarMercadoLivreSimulado(lojas, mlLog, fetchReal, cenario);
+
+  // Shopee simulada: autoriza a loja direto (sem o fluxo de navegador) e roda a
+  // sincronização até concluir, como a reconciliação faria.
+  if (sandbox) {
+    const conta = contaPorId(SHP)!;
+    const cs = cacheDaConta(cache, conta);
+    const tok = JSON.parse(readFileSync(sandboxTok!, 'utf8'));
+    await cs.set(KShopee.cadeia, JSON.stringify({
+      access: tok.access_token, expiresAt: (tok.obtido + tok.expire_in) * 1000, refresh: tok.refresh_token,
+      refreshExpiresAt: Date.now() + 30 * 86_400_000, geracao: 'previa-sandbox', loja: { shopId: tok.shop_id, nome: 'Loja de teste (sandbox)', regiao: 'BR' },
+    }));
+    try {
+      for (let i = 0; i < 40; i++) { const r = await executarPassoShopee(cs, conta, { cargaInicialDias: 45 }); if (r.concluido) break; }
+    } finally {
+      // A renovação gira o refresh token: devolve o par atual ao arquivo local.
+      const raw = await cs.get(KShopee.cadeia);
+      if (raw) { const c = JSON.parse(raw); if (c.refresh !== tok.refresh_token) writeFileSync(sandboxTok!, JSON.stringify({ ...tok, access_token: c.access, refresh_token: c.refresh, expire_in: Math.round((c.expiresAt - Date.now()) / 1000), obtido: Math.floor(Date.now() / 1000) }), { mode: 0o600 }); }
+    }
+  } else if (op.shopee) {
+    // PREVIA_SHOPEE_FIXTURE: respostas reais capturadas no sandbox (sem tokens nem dados de comprador).
+    const fixture = process.env.PREVIA_SHOPEE_FIXTURE;
+    const dados = fixture ? JSON.parse(readFileSync(fixture, 'utf8')) : pedidosShopeeSimulados(Math.floor(Date.now() / 1000));
+    const shp = criarShopeeSimulada({ pedidos: dados.pedidos, escrow: dados.escrow, liberados: dados.liberados, pendentes: dados.pendentes, loja: { shop_name: 'Overwine (simulada)', region: 'BR' } });
+    const antes = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      return /shopee/.test(new URL(url).hostname) ? shp.fetch(input, init) : antes(input, init);
+    }) as typeof fetch;
+    const conta = contaPorId(SHP)!;
+    const cs = cacheDaConta(cache, conta);
+    const cfg = lerConfigConta(conta);
+    const t = await trocarCode(cs, cfg, 'code-valido', SHOP_ID);
+    await cs.set(KShopee.cadeia, JSON.stringify(montarCadeia(t, { shopId: SHOP_ID, nome: 'Overwine (simulada)', regiao: 'BR' })));
+    for (let i = 0; i < 20; i++) { const r = await executarPassoShopee(cs, conta, { cargaInicialDias: 45 }); if (r.concluido) break; }
+  }
 
   const cacheDG = cacheDaConta(cache, contaPorId(DG)!);
   await semear(cache, lojas[TOK_OW], TOK_OW, 7);

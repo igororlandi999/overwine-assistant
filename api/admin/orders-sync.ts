@@ -35,6 +35,7 @@ import { resolverContaDeAcao, mlUserIdDaConta, ContaInvalidaError, erroContaPara
 import { cacheDaConta } from '../../src/lib/cache/conta-cache.js';
 import { criarBackup, restaurarBackup, lerBackup } from '../../src/services/orders-backup.service.js';
 import { executarPassoAmazon, estadoAmazon, ETAPAS_AMAZON, type EtapaAmazon } from '../../src/amazon/sync.service.js';
+import { executarPassoShopee, estadoShopee, ETAPAS_SHOPEE, type EtapaShopee } from '../../src/shopee/sync.service.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   const cache = getCache();
@@ -78,7 +79,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // Ação: UMA conta. O GitHub Actions atual não envia conta → legada.
     let conta;
     try {
-      conta = resolverContaDeAcao(body.conta, { preparacao: body.preparacao === true, canais: ['ml', 'amazon'] });
+      conta = resolverContaDeAcao(body.conta, { preparacao: body.preparacao === true, canais: ['ml', 'amazon', 'shopee'] });
     } catch (e) {
       if (e instanceof ContaInvalidaError) return json(res, 400, erroContaParaHttp(e));
       throw e;
@@ -94,6 +95,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       console.info(`[orders-sync] amazon ip=${maskIp(ip)} conta=${conta.id} etapas=${(pedidas ?? ETAPAS_AMAZON).join(',')}`);
       const r = await executarPassoAmazon(cacheDados, conta, { etapas: pedidas });
       return json(res, r.ok || r.motivo === 'sync_em_andamento' ? 200 : 502, r);
+    }
+
+    // Shopee: mesmo endpoint, mesma proteção. `acao: 'estado'` só lê (saúde da
+    // integração, sem chamar a Shopee); o resto é um passo de pedidos + escrow.
+    if (conta.canal === 'shopee') {
+      if (body.acao === 'estado') return json(res, 200, { ok: true, ...(await estadoShopee(cacheDados, conta)) });
+      const pedidas = Array.isArray(body.etapas) ? body.etapas.filter((e): e is EtapaShopee => ETAPAS_SHOPEE.includes(e as EtapaShopee)) : undefined;
+      if (Array.isArray(body.etapas) && (!pedidas || pedidas.length !== body.etapas.length)) return json(res, 400, { error: 'etapa_invalida', validas: ETAPAS_SHOPEE });
+      console.info(`[orders-sync] shopee ip=${maskIp(ip)} conta=${conta.id} etapas=${(pedidas ?? ETAPAS_SHOPEE).join(',')}`);
+      const r = await executarPassoShopee(cacheDados, conta, { etapas: pedidas });
+      // `retomavel` é o contrato do workflow (orders-sync.yml): parcial ou lock
+      // ocupado = repetir; autorização/credencial = 502 (vermelho, de propósito:
+      // é o alarme de que a loja precisa ser autorizada de novo).
+      const emAndamento = r.motivo === 'sync_em_andamento';
+      return json(res, r.ok || emAndamento ? 200 : 502, { ...r, ok: r.ok || emAndamento, retomavel: emAndamento || (r.ok && !r.concluido) });
     }
 
     const uid = mlUserIdDaConta(conta);
