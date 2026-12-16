@@ -556,6 +556,12 @@ describe('leitura e indicadores', () => {
     expect(j.ranking.reduce((s: number, x: any) => s + x.unidades, 0)).toBe(j.vendas.unidades);
     // Campos pessoais da Shopee nunca aparecem (motivo de cancelamento é categoria, não dado pessoal).
     expect(r.body).not.toMatch(/"(buyer_username|buyer_user_id|buyer_user_name|recipient_address|buyer_cpf_id|phone|access_token|refresh_token)"/);
+    // Trava desligada: 503, nada é lido.
+    delete process.env.SHOPEE_ALEMMAR_ENABLED;
+    resetEnvForTests();
+    expect((await rel(adminShopee(), { conta: 'alemmar-shopee', de: '2026-12-01', ate: '2026-12-31' })).statusCode).toBe(503);
+    // Conta de outro canal é recusada: a ação só lê o namespace da conta Shopee.
+    expect((await rel(adminShopee(), { conta: 'overwine-ml', de: '2026-12-01', ate: '2026-12-31' })).statusCode).toBe(400);
     expect(shp.ml).toEqual([]);
   });
 

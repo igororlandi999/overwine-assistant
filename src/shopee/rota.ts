@@ -151,6 +151,7 @@ export async function tratarAcaoShopee(req: VercelRequest, res: VercelResponse, 
     if (acao === 'shopee-relatorio') {
       // Leitura administrativa do que já foi sincronizado (não chama a Shopee),
       // para homologar contra o Seller Center com a conta fora de CONTAS_ATIVAS.
+      lerConfigConta(conta); // trava desligada (ou ambiente sem credenciais, como o preview) → 503, nada é lido
       const br = (req.body ?? {}) as { de?: unknown; ate?: unknown; dados?: unknown };
       try {
         return json(res, 200, await montarRelatorioShopee(cacheDaConta(cache, conta), br.de, br.ate, { dados: br.dados === true }));
