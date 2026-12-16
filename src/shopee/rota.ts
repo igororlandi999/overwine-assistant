@@ -27,14 +27,16 @@ import { contaPorId } from '../config/contas.js';
 import { chaveAdminShopee, lerConfigConta } from './config.js';
 import { iniciarAutorizacao, concluirAutorizacao, confirmarPendente, estadoAdministrativo, ConfirmacaoError, type ResultadoCallback } from './autorizacao.js';
 import { estadoShopee, executarPassoShopee, ETAPAS_SHOPEE, type EtapaShopee } from './sync.service.js';
-import type { DepsShopee } from './auth.js';
+import { K as KAuth, estadoAutorizacao, impressao, obterAccessToken, parseCadeia, type DepsShopee } from './auth.js';
+import { criarClienteShopee } from './cliente.js';
+import { CAMINHOS } from './contrato.js';
 import { montarRelatorioShopee, RelatorioInvalidoError } from './relatorio.js';
 import { ShopeeErro, ShopeeDesativadaError, ShopeeConfiguracaoError } from './erros.js';
 
-export const ACOES_SHOPEE = ['shopee-iniciar', 'shopee-callback', 'shopee-status', 'shopee-confirmar', 'shopee-sincronizar', 'shopee-relatorio'] as const;
+export const ACOES_SHOPEE = ['shopee-iniciar', 'shopee-callback', 'shopee-status', 'shopee-confirmar', 'shopee-sincronizar', 'shopee-relatorio', 'shopee-renovar'] as const;
 type AcaoShopee = typeof ACOES_SHOPEE[number];
 const METODO: Record<AcaoShopee, 'GET' | 'POST'> = {
-  'shopee-iniciar': 'POST', 'shopee-callback': 'GET', 'shopee-status': 'POST', 'shopee-confirmar': 'POST', 'shopee-sincronizar': 'POST', 'shopee-relatorio': 'POST',
+  'shopee-iniciar': 'POST', 'shopee-callback': 'GET', 'shopee-status': 'POST', 'shopee-confirmar': 'POST', 'shopee-sincronizar': 'POST', 'shopee-relatorio': 'POST', 'shopee-renovar': 'POST',
 };
 
 export function ehAcaoShopee(a: string): a is AcaoShopee {
@@ -159,6 +161,33 @@ export async function tratarAcaoShopee(req: VercelRequest, res: VercelResponse, 
         if (e instanceof RelatorioInvalidoError) return json(res, 400, { error: e.message });
         throw e;
       }
+    }
+    if (acao === 'shopee-renovar') {
+      // Renovação ANTECIPADA do access token, pelo MESMO caminho da renovação por
+      // recusa (obterAccessToken com o access atual marcado como inutilizável):
+      // mesmo lock, mesmo compare-and-set, mesmo registro de recusa. Não mexe em
+      // datas: a Shopee devolve o novo par e as novas validades. Depois, uma
+      // leitura real (lista de pedidos) com o token novo. Nada de token na resposta.
+      const cfg = lerConfigConta(conta);
+      const cc = cacheDaConta(cache, conta);
+      const anterior = parseCadeia(await cc.get(KAuth.cadeia));
+      if (!anterior) return json(res, 409, { error: 'nao_autorizada' });
+      const antes = await estadoAutorizacao(cc);
+      await obterAccessToken(cc, cfg, deps, { rejeitado: anterior.access });
+      const nova = parseCadeia(await cc.get(KAuth.cadeia));
+      const depois = await estadoAutorizacao(cc);
+      // Consulta real com o token novo: lista de pedidos das últimas 24 h (mesma chamada da sincronização).
+      const agoraS = Math.floor(Date.now() / 1000);
+      const lista = await criarClienteShopee(cc, cfg, deps).get<{ order_list?: unknown[]; more?: boolean }>(CAMINHOS.listaPedidos, {
+        time_range_field: 'update_time', time_from: agoraS - 86_400, time_to: agoraS, page_size: 50,
+      });
+      console.info(`[shopee:renovar] conta=${conta.id} ok`);
+      return json(res, 200, {
+        ok: true, antes, depois,
+        accessNovo: !!nova && impressao(nova.access) !== impressao(anterior.access),
+        refreshRotacionado: !!nova && impressao(nova.refresh) !== impressao(anterior.refresh),
+        consulta: { caminho: CAMINHOS.listaPedidos, ok: true, pedidosAtualizados24h: Array.isArray(lista.order_list) ? lista.order_list.length : null, mais: lista.more === true },
+      });
     }
     if (acao === 'shopee-sincronizar') {
       // Carga controlada SÓ da Shopee, com a sessão do dashboard + SHOPEE_ADMIN_KEY:
