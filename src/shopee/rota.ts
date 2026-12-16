@@ -28,12 +28,13 @@ import { chaveAdminShopee, lerConfigConta } from './config.js';
 import { iniciarAutorizacao, concluirAutorizacao, confirmarPendente, estadoAdministrativo, ConfirmacaoError, type ResultadoCallback } from './autorizacao.js';
 import { estadoShopee, executarPassoShopee, ETAPAS_SHOPEE, type EtapaShopee } from './sync.service.js';
 import type { DepsShopee } from './auth.js';
+import { montarRelatorioShopee, RelatorioInvalidoError } from './relatorio.js';
 import { ShopeeErro, ShopeeDesativadaError, ShopeeConfiguracaoError } from './erros.js';
 
-export const ACOES_SHOPEE = ['shopee-iniciar', 'shopee-callback', 'shopee-status', 'shopee-confirmar', 'shopee-sincronizar'] as const;
+export const ACOES_SHOPEE = ['shopee-iniciar', 'shopee-callback', 'shopee-status', 'shopee-confirmar', 'shopee-sincronizar', 'shopee-relatorio'] as const;
 type AcaoShopee = typeof ACOES_SHOPEE[number];
 const METODO: Record<AcaoShopee, 'GET' | 'POST'> = {
-  'shopee-iniciar': 'POST', 'shopee-callback': 'GET', 'shopee-status': 'POST', 'shopee-confirmar': 'POST', 'shopee-sincronizar': 'POST',
+  'shopee-iniciar': 'POST', 'shopee-callback': 'GET', 'shopee-status': 'POST', 'shopee-confirmar': 'POST', 'shopee-sincronizar': 'POST', 'shopee-relatorio': 'POST',
 };
 
 export function ehAcaoShopee(a: string): a is AcaoShopee {
@@ -146,6 +147,17 @@ export async function tratarAcaoShopee(req: VercelRequest, res: VercelResponse, 
     }
     if (acao === 'shopee-status') {
       return json(res, 200, { ...(await estadoAdministrativo(cache, conta.id)), saude: await estadoShopee(cacheDaConta(cache, conta), conta) });
+    }
+    if (acao === 'shopee-relatorio') {
+      // Leitura administrativa do que já foi sincronizado (não chama a Shopee),
+      // para homologar contra o Seller Center com a conta fora de CONTAS_ATIVAS.
+      const br = (req.body ?? {}) as { de?: unknown; ate?: unknown; dados?: unknown };
+      try {
+        return json(res, 200, await montarRelatorioShopee(cacheDaConta(cache, conta), br.de, br.ate, { dados: br.dados === true }));
+      } catch (e) {
+        if (e instanceof RelatorioInvalidoError) return json(res, 400, { error: e.message });
+        throw e;
+      }
     }
     if (acao === 'shopee-sincronizar') {
       // Carga controlada SÓ da Shopee, com a sessão do dashboard + SHOPEE_ADMIN_KEY:
