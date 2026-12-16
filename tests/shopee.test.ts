@@ -537,6 +537,35 @@ describe('leitura e indicadores', () => {
     expect(shp.ml).toEqual([]);
   });
 
+  it('shopee-renovar: renovação antecipada pelo caminho normal, rotação do refresh, consulta real e nenhum token na resposta', async () => {
+    const shp = await autorizar(usarShopee(cenario()));
+    const antes = parseCadeia(await cc().get(KT.cadeia))!;
+    vi.setSystemTime(AGORA + 3600_000);   // 1 h depois: access ainda válido, renovação antecipada
+    const ren = (h: Record<string, string>) => chamar(authHandler, { method: 'POST', query: { action: 'shopee-renovar' }, headers: h, body: { conta: 'alemmar-shopee' } });
+    expect((await ren({ ...auth(), 'x-admin-key': TEST_ENV.ADMIN_KEY, 'content-type': 'application/json' })).statusCode).toBe(403);
+    const r = await ren(adminShopee());
+    expect(r.statusCode, r.body).toBe(200);
+    const j = r.json();
+    const depois = parseCadeia(await cc().get(KT.cadeia))!;
+    expect(depois.access).not.toBe(antes.access);
+    expect(depois.refresh).not.toBe(antes.refresh);
+    expect(depois.expiresAt).toBeGreaterThan(antes.expiresAt);
+    expect(j).toMatchObject({ ok: true, accessNovo: true, refreshRotacionado: true, consulta: { ok: true, caminho: CAMINHOS.listaPedidos } });
+    expect(typeof j.consulta.pedidosAtualizados24h).toBe('number');
+    expect(Date.parse(j.depois.accessValidoAte)).toBeGreaterThan(Date.parse(j.antes.accessValidoAte));
+    expect(shp.chamadas.filter(c => c.caminho === '/api/v2/auth/access_token/get')).toHaveLength(1);
+    expect(shp.chamadas.at(-1)!.caminho).toBe(CAMINHOS.listaPedidos);
+    for (const t of [antes.access, antes.refresh, depois.access, depois.refresh]) expect(r.body).not.toContain(t);
+    // O refresh antigo não serve mais (rotação real), e o novo segue funcionando.
+    const r2 = await ren(adminShopee());
+    expect(r2.statusCode, r2.body).toBe(200);
+    // Trava desligada: 503, nada é chamado.
+    delete process.env.SHOPEE_ALEMMAR_ENABLED; resetEnvForTests();
+    const n = shp.chamadas.length;
+    expect((await ren(adminShopee())).statusCode).toBe(503);
+    expect(shp.chamadas.length).toBe(n);
+  });
+
   it('shopee-relatorio: leitura administrativa do período com a conta fora do dashboard, mesmos números das métricas', async () => {
     const shp = await autorizar(usarShopee(cenario()));
     await sincronizarAteConcluir();
