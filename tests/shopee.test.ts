@@ -477,6 +477,37 @@ describe('leitura e indicadores', () => {
     expect(financeiroShopeeDoPeriodo([], [], rep).liquidoCompleto).toBe(0);
   });
 
+  it('produção controlada: trava ligada e conta FORA de CONTAS_ATIVAS — admin autoriza e sincroniza com preparação; o dashboard não vê a Shopee', async () => {
+    process.env.CONTAS_ATIVAS = 'overwine-ml';
+    resetEnvForTests();
+    const shp = await autorizar(usarShopee(cenario()));
+    // Sincronização sem preparação: recusada (conta inativa).
+    const sem = await chamar(syncHandler, { method: 'POST', headers: adminSync(), body: { conta: 'alemmar-shopee' } });
+    expect(sem.statusCode).not.toBe(200);
+    // Com preparação (carga inicial controlada): roda até o fim.
+    let fim: any = null;
+    for (let i = 0; i < 10 && !fim; i++) {
+      const r = await chamar(syncHandler, { method: 'POST', headers: adminSync(), body: { conta: 'alemmar-shopee', preparacao: true } });
+      expect(r.statusCode, r.body).toBe(200);
+      if (r.json().concluido) fim = r.json();
+    }
+    expect(fim).toBeTruthy();
+    expect((await lerColecao<any>(cc(), 'pedidos')).length).toBe(6);
+    // Leitura do dashboard (sessão comum): a conta inativa não é servida.
+    const st = await chamar(ordersHandler, { query: { resource: 'status', alvo: 'ativos', contas: 'alemmar-shopee' }, headers: auth() });
+    expect(st.statusCode).not.toBe(200);
+    const m = await chamar(ordersHandler, { query: { resource: 'metrics', contas: 'alemmar-shopee', from: '2026-12-01', to: '2026-12-31' }, headers: auth() });
+    expect(m.statusCode).not.toBe(200);
+    // Estado administrativo continua acessível, sem token.
+    const adm = await chamar(authHandler, { method: 'POST', query: { action: 'shopee-status' }, headers: adminShopee(), body: { conta: 'alemmar-shopee' } });
+    expect(adm.statusCode).toBe(200);
+    const cadeia = JSON.parse((await cc().get('shp:tokens'))!);
+    expect(adm.body).not.toContain(cadeia.access);
+    expect(adm.body).not.toContain(cadeia.refresh);
+    expect(adm.json().saude).toMatchObject({ ativa: false, habilitada: true });
+    expect(shp.ml).toEqual([]);
+  });
+
   it('rotas existentes servem a Shopee: status, lista, métricas e catálogo declarado; ML nunca chamado', async () => {
     const shp = await autorizar(usarShopee(cenario()));
     await sincronizarAteConcluir();
