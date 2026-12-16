@@ -17,6 +17,11 @@ O Claude prepara comandos, confere respostas e compara números.
 
 - [ ] E-mail de aprovação do Go-Live recebido; no console, o app mostra o
       Live Partner_id e a Live API Partner Key.
+      O resultado da revisão vai para o e-mail da CONTA DE DESENVOLVEDOR da
+      Shopee (caixa comercial@ da Overwine), não para o Gmail pessoal —
+      conferir também o spam. O console é a fonte definitiva: o aviso
+      "Application to go live is under review" some e o App Status deixa de
+      ser "Developing".
 - [ ] Branch `feat/shopee-leitura` revisada nos dois repositórios
       (backend e dashboard), testes verdes (`npm test` e `node --test tests/*.mjs`).
 - [ ] Ponto de rollback anotado: backend `ea8f809`, dashboard `99f1c95`
@@ -162,6 +167,12 @@ Para dois meses fechados (ex.: novembro) e o mês corrente:
 - [ ] Console da Shopee → API Calls Statistics: volume compatível (dezenas a
       poucas centenas de chamadas por dia).
 - [ ] Lembrete na agenda 15 dias antes de `autorizacaoDaLojaExpiraEm`.
+- [ ] **Partner Key vale 180 dias** a partir da geração e NÃO é renovada
+      automaticamente: vencida, as chamadas são bloqueadas. Lembrete na agenda
+      15 dias antes; o reset é feito por Igor no Console (App List → Overwine
+      Dashboard). Na troca, a chave antiga pode continuar valendo por até 72 h:
+      atualizar `SHOPEE_PARTNER_KEY` na Vercel + Redeploy dentro desse prazo.
+      O reset não exige nova autorização da loja.
 
 ## 13. Rollback
 
