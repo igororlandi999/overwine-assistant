@@ -11,6 +11,36 @@ Isolamento: nada aqui toca OverHub, Overwine One nem a autorização da Control
 Responsáveis: **Igor** faz tudo o que envolve segredo, aprovação ou deploy.
 O Claude prepara comandos, confere respostas e compara números.
 
+## Situação em 16/12/2026
+
+- **Go-Live aprovado** (visto no console em 16/12, ~11h): app "Online",
+  Live Partner_id 2059955, Live API Partner Key válida até 14/06/2027 12:59.
+  Anotar a data de troca da chave (ver "Validade da Partner Key").
+- **Homologação no sandbox v2 concluída** (loja de teste 228061534, pedidos
+  fictícios), só leitura pela integração real:
+  - assinatura, troca de code, renovação com rotação do refresh, dados da loja;
+  - pedidos com 1 e 3 produtos, quantidades 1 a 3, desconto do vendedor
+    (preço 150 → 120), cancelamento pelo vendedor;
+  - escrow: os 23 campos lidos existem; `items[].discounted_price` do escrow
+    é TOTAL da linha (a integração não usa esse campo, usa os totais do pedido
+    e o preço unitário do detalhe);
+  - repasses pendentes: a lista vem em `response.list` (corrigido no commit
+    2d02915; antes ficaria vazia), paginação por `next_page.cursor`, datas
+    ignoradas para pendentes, status em texto ("Aguardando o pedido ser
+    concluído");
+  - sincronização incremental e sem duplicidade (rodada 1: 4 pedidos,
+    rodada 2: +1, 5 únicos); bruto 950, 4 vendas, 9 unidades, ticket 237,50,
+    a receber 950 — iguais aos valores da API.
+- **Não reproduzível no sandbox BR** (ficam para a comparação com o Seller
+  Center, etapa 7): despacho exige NF-e válida na SEFAZ, então nenhum pedido
+  chega a enviado/concluído; sem isso não há repasse liberado, devolução nem
+  reembolso. Comissão e taxas vêm zeradas no sandbox. A ferramenta Test Order
+  não aplica cupom.
+- Host do sandbox v2: `openplatform.sandbox.test-stable.shopee.sg` (o host
+  antigo `partner.test-stable.shopeemobile.com` recusa a chave de teste).
+- Prévia local com dados reais capturados: `PREVIA_SHOPEE=true
+  PREVIA_SHOPEE_FIXTURE=<captura.json> npx vite-node e2e/previa.ts`.
+
 ---
 
 ## 0. Antes de começar
