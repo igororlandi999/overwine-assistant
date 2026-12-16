@@ -103,6 +103,33 @@ nunca como zero.
 
 ---
 
+## Publicação em produção (16/12/2026, ~15h20–15h35 BRT)
+
+- **Renovação antecipada** (`shopee-renovar`, PR #18, deploy
+  `dpl_EcrmT1N98TcJWXg6Jzz5xvA5FGdA`): access novo e refresh rotacionado;
+  access válido até 16/12 22:23 UTC, refresh até 15/01/2027 18:23 UTC.
+  Consulta real `get_order_list` ok (15 pedidos atualizados em 24 h) e a
+  sincronização seguinte concluiu todas as etapas. Logs sem tokens.
+- **Frontend**: PR #11 (`6a8d314`) mesclado em `main` como `addc79a`;
+  GitHub Pages publicado (build `pages build and deployment` verde).
+- **Ativação**: `CONTAS_ATIVAS` passou de `degustar-ml,alemmar-amazon` para
+  `degustar-ml,alemmar-amazon,alemmar-shopee` (só produção) e o backend foi
+  reimplantado (`dpl_3jcR15xsWLziEH4t9J6usaJWBh33`). Selecionáveis:
+  overwine-ml, degustar-ml, alemmar-amazon, alemmar-shopee. Degustar segue
+  só no Mercado Livre (Amazon e Shopee da Degustar inativas).
+- **Sincronização manual**: workflow `orders-sync.yml` disparado com nenhuma
+  outra execução em andamento (run 49872061457); todos os jobs verdes, o de
+  `alemmar-shopee` concluiu pedidos, escrow e repasses em 1 passo.
+- **Dashboard oficial, dezembro/2026 (mês atual, em 16/12)**:
+  Shopee sozinha 46 vendas, bruto R$ 5.131,69, 57 unidades, ticket
+  R$ 111,56, 10 repasses liberados (R$ 678,88) e 36 a receber
+  (R$ 2.507,80 previstos), 12 cancelamentos; consolidado Overwine
+  (ML + Amazon + Shopee) R$ 116.274, 887 transações; Overwine ML
+  R$ 100.677; Degustar R$ 2.597 (inalterada). Indicadores sem fonte na
+  Shopee aparecem como "indisponível".
+- **Pendente**: conferir a renovação automática por vencimento depois da
+  execução agendada das 00:17 UTC; rotacionar `SHOPEE_ADMIN_KEY` (Igor).
+
 ## 0. Antes de começar
 
 - [ ] E-mail de aprovação do Go-Live recebido; no console, o app mostra o
