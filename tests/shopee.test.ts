@@ -67,7 +67,9 @@ function usarShopee(cen: CenarioShopee) {
   const ml: string[] = [];
   globalThis.fetch = (async (input: any, init?: any) => {
     const url = String(typeof input === 'string' ? input : input.url ?? input);
-    if (url.includes('mercadolibre.com') || url.includes('amazon')) { ml.push(url); throw new Error('ML/Amazon não podem ser chamados'); }
+    const host = new URL(url).hostname;
+    const doDominio = (d: string) => host === d || host.endsWith('.' + d);
+    if (doDominio('mercadolibre.com') || doDominio('mercadolivre.com.br') || doDominio('amazon.com') || doDominio('amazonaws.com')) { ml.push(url); throw new Error('ML/Amazon não podem ser chamados'); }
     return shp.fetch(input, init);
   }) as typeof fetch;
   return Object.assign(shp, { ml });
