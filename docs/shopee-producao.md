@@ -41,6 +41,66 @@ O Claude prepara comandos, confere respostas e compara números.
 - Prévia local com dados reais capturados: `PREVIA_SHOPEE=true
   PREVIA_SHOPEE_FIXTURE=<captura.json> npx vite-node e2e/previa.ts`.
 
+## Homologação com dados reais (16/12/2026)
+
+Relatório completo (Claude Docs, privado do Igor): "Homologação da integração
+Shopee — Dashboard de Vendas Overwine".
+
+- Loja real autorizada (shop_id 1782643363) e carga de 365 dias concluída:
+  84 pedidos, 67 escrows, 22 repasses liberados, 38 pendentes, nenhuma janela
+  recusada. Primeiro pedido da loja: 24/06/2026; o Seller Center lista os
+  mesmos 84, então a cobertura é completa.
+- Conciliação com o Seller Center pedido a pedido (ação somente leitura
+  `shopee-relatorio`, PR #17): número, status, unidades e valor pago iguais
+  nos 84; repasses iguais centavo a centavo (R$ 1.491,35 liberados, R$ 2.629,72
+  a receber); bruto R$ 6.630,09, 60 vendas, 76 unidades, ticket R$ 110,50.
+- Única divergência: descontos bancados pela Shopee em nov/2026, R$ 16,74
+  (dashboard R$ 87,64 × Seller Center R$ 104,38). Causa provável: pedidos pagos
+  e depois cancelados, cujo escrow vem zerado. Não entra em bruto, repasses,
+  líquido, tarifas nem ticket; a tela sinaliza a limitação.
+- Não validados diretamente (sem relatório equivalente no Seller Center):
+  comissão e taxas por linha, e o ranking por produto. Validados de forma
+  indireta (líquido e itens por pedido iguais).
+- Ajustes de tela no frontend (PR #11 do ml-dashboard-overwine): última venda
+  só de vendas válidas; ticket médio com uma fonte e centavos nas duas abas;
+  motivo visível quando os cancelamentos estão indisponíveis; ressalva nos
+  descontos bancados pela Shopee.
+
+### Validades
+
+| Credencial | Validade | Renovação |
+| --- | --- | --- |
+| Access token | 4 h | automática, no primeiro uso depois de vencer |
+| Refresh token | 30 dias desde a última troca | automática a cada troca do access (sincronização) |
+| Autorização da loja | 1 ano (16/12/2027) | manual: reautorizar (passos 4–5); lembrete agendado para 01/12/2027 |
+| Live Partner Key | 180 dias (14/06/2027) | manual: reset no console + `SHOPEE_PARTNER_KEY` + Redeploy; lembrete agendado para 01/06/2027 |
+
+### Consumo
+
+Medido numa loja simulada do mesmo tamanho (`e2e/medir-consumo.ts`, fora do
+Git): por passo de sincronização, 38 comandos no Redis, 2 chamadas à Shopee,
+menos de 1 KB gravado; ~170 KB de dados da Shopee guardados. A agenda (8 por
+dia) dá ~300 comandos/dia. Com o dashboard aberto, a tela pede atualização a
+cada ~2 min (poll de 60 s + idade máxima de 110 s, e o backend aceita uma a
+cada 120 s por conta): 30 passos/h, até ~9.100 comandos em 8 h. O Redis
+(Upstash, integração da Vercel) está no plano **Pay As You Go** (US$ 0,20 por
+100 mil comandos, sem limite mensal), não no gratuito.
+
+## Fase 2 da integração Shopee (registrada, NÃO implementada)
+
+Fora do escopo desta integração, que é de vendas e somente leitura. Cada item
+exige escopo, permissões da API e aprovação próprios:
+
+- catálogo de anúncios (ativos, pausados, preço);
+- estoque;
+- anúncios e desempenho por anúncio;
+- publicidade (Shopee Ads);
+- visitas e conversão;
+- expedição (prazos, envio, etiquetas).
+
+Até lá, esses indicadores aparecem como "indisponível" ou "não integrado",
+nunca como zero.
+
 ---
 
 ## 0. Antes de começar
@@ -196,8 +256,8 @@ Para dois meses fechados (ex.: novembro) e o mês corrente:
 
 ## 10. Ativação controlada da Shopee (Igor)
 
-- [ ] Vercel: `CONTAS_ATIVAS=degustar-ml,alemmar-amazon,alemmar-shopee` +
-      **Redeploy**.
+- [ ] Vercel: acrescentar `,alemmar-shopee` ao valor atual de
+      `CONTAS_ATIVAS`, sem remover nenhuma conta + **Redeploy**.
 - [ ] `/api/orders/contas` → `alemmar-shopee` selecionável.
 - [ ] A partir daqui a reconciliação agendada (a cada 3 h) inclui a Shopee e
       mantém o refresh token vivo (vale 30 dias).
