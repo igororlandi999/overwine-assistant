@@ -100,16 +100,22 @@ por chat, e-mail, commit ou arquivo.
 ## Como as ações administrativas são feitas (sem arquivo de segredos)
 
 Todas as ações da Shopee (`shopee-status`, `shopee-iniciar`, `shopee-confirmar`,
-`shopee-sincronizar`) exigem a **sessão do dashboard** + `X-Admin-Key:
-$SHOPEE_ADMIN_KEY`. Nenhuma usa a `ADMIN_KEY` geral nem a senha do dashboard
-fora do navegador:
+`shopee-sincronizar`) exigem uma **sessão do dashboard** + `X-Admin-Key:
+$SHOPEE_ADMIN_KEY`. Nenhuma usa a `ADMIN_KEY` geral.
 
-1. Igor entra no dashboard publicado no Chrome (login normal).
-2. Na mesma aba, o Claude cria um campo temporário onde Igor cola a
-   `SHOPEE_ADMIN_KEY`. A chave fica só na memória da página (some ao recarregar),
-   e a sessão é a que o próprio dashboard já guarda. O Claude não lê nem devolve
-   nenhum dos dois: só os resultados (link, estado, contagens).
-3. As chamadas saem da própria aba do dashboard, como as do dia a dia.
+Por desenho (teste "o CORS não libera X-Admin-Key para navegador nenhum"), a
+aba do dashboard no GitHub Pages NÃO pode enviar chave administrativa ao
+backend. Por isso as chamadas saem de uma aba na **própria origem do backend**
+(`https://overwine-assistant.vercel.app`), onde não há CORS:
+
+1. O Claude abre no Chrome uma página do backend (por exemplo
+   `/api/auth/session`) e cria nela um painel temporário com dois campos de
+   senha: senha do dashboard e `SHOPEE_ADMIN_KEY`.
+2. Igor digita os dois. O painel faz o login normal (`/api/auth/login`, sessão
+   comum de 12 h) e guarda sessão e chave só na memória da página — somem ao
+   recarregar ou fechar a aba. O Claude não lê nem devolve nenhum dos dois:
+   só os resultados (link, estado sem tokens, contagens).
+3. Ao final, o painel faz `logout` e a sessão é destruída no servidor.
 
 ## 4. Autorização da loja (Igor, com o Claude acompanhando)
 
@@ -136,7 +142,7 @@ minutos e só uma vez.
 ## 6. Carga histórica inicial (conta ainda inativa)
 
 `POST /api/auth/shopee-sincronizar {"conta":"alemmar-shopee"}` (sessão +
-`X-Admin-Key: $SHOPEE_ADMIN_KEY`, pela aba do dashboard), repetido até
+`X-Admin-Key: $SHOPEE_ADMIN_KEY`, pelo painel na origem do backend), repetido até
 `concluido: true`. Alternativa equivalente com a ADMIN_KEY geral:
 `POST /api/admin/orders-sync {"conta":"alemmar-shopee","preparacao":true}`. Cada passo lê
 até 20 s; o limite é 20 chamadas administrativas da Shopee / 10 min por IP (orders-sync: 10 / 10 min).
