@@ -97,6 +97,20 @@ por chat, e-mail, commit ou arquivo.
       `credenciais.completas: true`.
 - [ ] A conta continua fora do dashboard (não está em `CONTAS_ATIVAS`).
 
+## Como as ações administrativas são feitas (sem arquivo de segredos)
+
+Todas as ações da Shopee (`shopee-status`, `shopee-iniciar`, `shopee-confirmar`,
+`shopee-sincronizar`) exigem a **sessão do dashboard** + `X-Admin-Key:
+$SHOPEE_ADMIN_KEY`. Nenhuma usa a `ADMIN_KEY` geral nem a senha do dashboard
+fora do navegador:
+
+1. Igor entra no dashboard publicado no Chrome (login normal).
+2. Na mesma aba, o Claude cria um campo temporário onde Igor cola a
+   `SHOPEE_ADMIN_KEY`. A chave fica só na memória da página (some ao recarregar),
+   e a sessão é a que o próprio dashboard já guarda. O Claude não lê nem devolve
+   nenhum dos dois: só os resultados (link, estado, contagens).
+3. As chamadas saem da própria aba do dashboard, como as do dia a dia.
+
 ## 4. Autorização da loja (Igor, com o Claude acompanhando)
 
 O link vale **5 minutos** (timestamp do sign); o `code` devolvido vale 10
@@ -121,9 +135,11 @@ minutos e só uma vez.
 
 ## 6. Carga histórica inicial (conta ainda inativa)
 
-`POST /api/admin/orders-sync {"conta":"alemmar-shopee","preparacao":true}`
-(`X-Admin-Key: $ADMIN_KEY`), repetido até `concluido: true`. Cada passo lê
-até 20 s; o rate limit da rota é 10 chamadas / 10 min.
+`POST /api/auth/shopee-sincronizar {"conta":"alemmar-shopee"}` (sessão +
+`X-Admin-Key: $SHOPEE_ADMIN_KEY`, pela aba do dashboard), repetido até
+`concluido: true`. Alternativa equivalente com a ADMIN_KEY geral:
+`POST /api/admin/orders-sync {"conta":"alemmar-shopee","preparacao":true}`. Cada passo lê
+até 20 s; o limite é 20 chamadas administrativas da Shopee / 10 min por IP (orders-sync: 10 / 10 min).
 
 - [ ] Pedidos: janelas de 15 dias por `update_time`, 365 dias para trás.
 - [ ] Escrow (composição financeira): até 15 pedidos por passo.

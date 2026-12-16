@@ -24,16 +24,16 @@ import { validateSession } from '../lib/session.js';
 import { safeEquals, rateLimitOk, readBearer, clientIp, maskIp, json } from '../lib/http.js';
 import { cacheDaConta } from '../lib/cache/conta-cache.js';
 import { contaPorId } from '../config/contas.js';
-import { chaveAdminShopee } from './config.js';
+import { chaveAdminShopee, lerConfigConta } from './config.js';
 import { iniciarAutorizacao, concluirAutorizacao, confirmarPendente, estadoAdministrativo, ConfirmacaoError, type ResultadoCallback } from './autorizacao.js';
-import { estadoShopee } from './sync.service.js';
+import { estadoShopee, executarPassoShopee, ETAPAS_SHOPEE, type EtapaShopee } from './sync.service.js';
 import type { DepsShopee } from './auth.js';
 import { ShopeeErro, ShopeeDesativadaError, ShopeeConfiguracaoError } from './erros.js';
 
-export const ACOES_SHOPEE = ['shopee-iniciar', 'shopee-callback', 'shopee-status', 'shopee-confirmar'] as const;
+export const ACOES_SHOPEE = ['shopee-iniciar', 'shopee-callback', 'shopee-status', 'shopee-confirmar', 'shopee-sincronizar'] as const;
 type AcaoShopee = typeof ACOES_SHOPEE[number];
 const METODO: Record<AcaoShopee, 'GET' | 'POST'> = {
-  'shopee-iniciar': 'POST', 'shopee-callback': 'GET', 'shopee-status': 'POST', 'shopee-confirmar': 'POST',
+  'shopee-iniciar': 'POST', 'shopee-callback': 'GET', 'shopee-status': 'POST', 'shopee-confirmar': 'POST', 'shopee-sincronizar': 'POST',
 };
 
 export function ehAcaoShopee(a: string): a is AcaoShopee {
@@ -146,6 +146,20 @@ export async function tratarAcaoShopee(req: VercelRequest, res: VercelResponse, 
     }
     if (acao === 'shopee-status') {
       return json(res, 200, { ...(await estadoAdministrativo(cache, conta.id)), saude: await estadoShopee(cacheDaConta(cache, conta), conta) });
+    }
+    if (acao === 'shopee-sincronizar') {
+      // Carga controlada SÓ da Shopee, com a sessão do dashboard + SHOPEE_ADMIN_KEY:
+      // dispensa a ADMIN_KEY geral (que abre o orders-sync de todas as contas).
+      // Vale com a conta fora de CONTAS_ATIVAS (é preparação deliberada); exige
+      // a trava e as credenciais, como as demais ações.
+      lerConfigConta(conta);
+      const bs = (req.body ?? {}) as { etapas?: unknown };
+      const pedidas = Array.isArray(bs.etapas) ? bs.etapas.filter((e): e is EtapaShopee => ETAPAS_SHOPEE.includes(e as EtapaShopee)) : undefined;
+      if (Array.isArray(bs.etapas) && (!pedidas || pedidas.length !== bs.etapas.length)) return json(res, 400, { error: 'etapa_invalida', validas: ETAPAS_SHOPEE });
+      console.info(`[shopee:sincronizar] conta=${conta.id} etapas=${(pedidas ?? ETAPAS_SHOPEE).join(',')}`);
+      const r = await executarPassoShopee(cacheDaConta(cache, conta), conta, { etapas: pedidas });
+      const emAndamento = r.motivo === 'sync_em_andamento';
+      return json(res, r.ok || emAndamento ? 200 : 502, { ...r, ok: r.ok || emAndamento, retomavel: emAndamento || (r.ok && !r.concluido) });
     }
     const b = (req.body ?? {}) as { id?: unknown; shop_id?: unknown; substituir?: unknown };
     const r = await confirmarPendente(cache, conta.id, { sessaoId }, b);

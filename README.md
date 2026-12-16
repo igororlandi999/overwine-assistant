@@ -575,7 +575,11 @@ existe para nenhuma rota.
 Loja diferente de `SHOPEE_ALEMMAR_SHOP_ID` é recusada antes de trocar o code.
 
 **Sincronizar**: `POST /api/admin/orders-sync {"conta":"alemmar-shopee"}`
-(`X-Admin-Key: $ADMIN_KEY`; `"acao":"estado"` só lê a saúde). Pedidos por
+(`X-Admin-Key: $ADMIN_KEY`; `"acao":"estado"` só lê a saúde). Para a carga
+inicial sem a ADMIN_KEY geral: `POST /api/auth/shopee-sincronizar
+{"conta":"alemmar-shopee"}` com a sessão do dashboard + `X-Admin-Key:
+$SHOPEE_ADMIN_KEY` (só a Shopee; vale com a conta fora de `CONTAS_ATIVAS`;
+exige a trava). Pedidos por
 `update_time` em janelas de 15 dias (carga inicial de 365 dias), mesclados
 por `order_sn` (sem duplicidade); escrow por pedido, final em COMPLETED/
 CANCELLED. Nenhum dado pessoal do comprador é pedido nem gravado.

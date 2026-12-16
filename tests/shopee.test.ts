@@ -508,6 +508,33 @@ describe('leitura e indicadores', () => {
     expect(shp.ml).toEqual([]);
   });
 
+  it('shopee-sincronizar: carga controlada com sessão + SHOPEE_ADMIN_KEY, sem a ADMIN_KEY geral; só a Shopee', async () => {
+    process.env.CONTAS_ATIVAS = 'overwine-ml';
+    resetEnvForTests();
+    const shp = await autorizar(usarShopee(cenario()));
+    const sinc = (headers: Record<string, string>, body: unknown = { conta: 'alemmar-shopee' }) =>
+      chamar(authHandler, { method: 'POST', query: { action: 'shopee-sincronizar' }, headers, body });
+    // Sem sessão: 401. Com a ADMIN_KEY geral no lugar da Shopee: 403.
+    expect((await sinc({ 'x-admin-key': CONFIG_TESTE.SHOPEE_ADMIN_KEY, 'content-type': 'application/json' })).statusCode).toBe(401);
+    expect((await sinc({ ...auth(), 'x-admin-key': TEST_ENV.ADMIN_KEY, 'content-type': 'application/json' })).statusCode).toBe(403);
+    // Conta de outro canal: recusada.
+    expect((await sinc(adminShopee(), { conta: 'overwine-ml' })).statusCode).toBe(400);
+    expect((await sinc(adminShopee(), { conta: 'alemmar-shopee', etapas: ['estoque'] })).statusCode).toBe(400);
+    let fim: any = null;
+    for (let i = 0; i < 10 && !fim; i++) {
+      const r = await sinc(adminShopee());
+      expect(r.statusCode, r.body).toBe(200);
+      if (r.json().concluido) fim = r.json();
+    }
+    expect(fim).toMatchObject({ ok: true, concluido: true, retomavel: false });
+    expect((await lerColecao<any>(cc(), 'pedidos')).length).toBe(6);
+    // Trava desligada: 503, nada roda.
+    delete process.env.SHOPEE_ALEMMAR_ENABLED;
+    resetEnvForTests();
+    expect((await sinc(adminShopee())).statusCode).toBe(503);
+    expect(shp.ml).toEqual([]);
+  });
+
   it('rotas existentes servem a Shopee: status, lista, métricas e catálogo declarado; ML nunca chamado', async () => {
     const shp = await autorizar(usarShopee(cenario()));
     await sincronizarAteConcluir();
