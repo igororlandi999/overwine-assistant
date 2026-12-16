@@ -23,6 +23,7 @@ import { normalizarPedido } from '../src/shopee/pedidos.js';
 import { fila, normalizarEscrow } from '../src/shopee/financeiro.js';
 import { projetarPedido, financeiroShopeeDoPeriodo, valorDosProdutos } from '../src/shopee/leitura.js';
 import { lerColecao } from '../src/shopee/store.js';
+import { itensDaResposta, normalizarPendente } from '../src/shopee/repasses.js';
 import { executarPassoShopee } from '../src/shopee/sync.service.js';
 import { ShopeeAutorizacaoError, ShopeeHttpError, ShopeeLimiteError } from '../src/shopee/erros.js';
 import {
@@ -367,6 +368,17 @@ describe('sincronização', () => {
 });
 
 describe('repasses e histórico', () => {
+  it('lê a renda no formato real do sandbox (list + next_page) e no documentado', () => {
+    // Formato capturado no sandbox v2 em 16/12/2026 (valores trocados).
+    const real = { list: [{ currency: 'BRL', estimated_escrow_amount: 300, estimated_payout_time: 0, order_sn: 'SN1', payment_method: 'Pix', status: 'Aguardando o pedido ser concluído' }], next_page: { cursor: 'c2', page_size: 1 } };
+    expect(itensDaResposta(real)).toEqual({ itens: real.list, cursor: 'c2' });
+    expect(itensDaResposta({ list: real.list }).cursor).toBe('');
+    expect(itensDaResposta({}).itens).toEqual([]);
+    expect(itensDaResposta({ income_detail_list: real.list }).itens).toHaveLength(1);
+    const p = normalizarPendente(real.list[0], new Date('2026-12-16T00:00:00Z'));
+    expect(p).toMatchObject({ orderSn: 'SN1', estimado: 300, previstoPara: null, moeda: 'BRL' });
+  });
+
   it('liberados em janelas de até 14 dias, sem duplicar ao reler; pendentes trocados por inteiro', async () => {
     const cen = cenario();
     const shp = await autorizar(usarShopee(cen));

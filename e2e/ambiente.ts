@@ -10,7 +10,7 @@
  * servidor para revisão visual).
  */
 import http from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FakeCache, TEST_ENV } from '../tests/fake-cache.js';
@@ -288,6 +288,19 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
     // tela com valor e com cobertura parcial. Em producao o padrao e desligado.
     TARIFA_REAL_VALIDADA: process.env.E2E_TARIFA_VALIDADA === 'false' ? 'false' : 'true',
   });
+  // Prévia com a loja de TESTE do sandbox v2 (rede real): credenciais e tokens
+  // vêm de arquivos locais indicados por variável de ambiente, nunca do Git.
+  const sandboxEnv = op.shopee ? process.env.PREVIA_SHOPEE_SANDBOX_ENV : undefined;
+  const sandboxTok = op.shopee ? process.env.PREVIA_SHOPEE_SANDBOX_TOKENS : undefined;
+  const sandbox = !!(sandboxEnv && sandboxTok);
+  if (sandbox) {
+    const kv = Object.fromEntries(readFileSync(sandboxEnv!, 'utf8').split(/\r?\n/).filter(l => /^\w+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')).trim(), l.slice(l.indexOf('=') + 1).trim()]));
+    const tok = JSON.parse(readFileSync(sandboxTok!, 'utf8'));
+    Object.assign(process.env, {
+      SHOPEE_PARTNER_ID: kv.SHOPEE_PARTNER_ID, SHOPEE_PARTNER_KEY: kv.SHOPEE_PARTNER_KEY,
+      SHOPEE_HOST: 'openplatform.sandbox.test-stable.shopee.sg', SHOPEE_ALEMMAR_SHOP_ID: String(tok.shop_id),
+    });
+  }
   resetEnvForTests();
   if (op.silencioso) { console.info = () => {}; }
 
@@ -300,8 +313,25 @@ export async function iniciarAmbiente(op: OpcoesAmbiente): Promise<Ambiente> {
 
   // Shopee simulada: autoriza a loja direto (sem o fluxo de navegador) e roda a
   // sincronização até concluir, como a reconciliação faria.
-  if (op.shopee) {
-    const dados = pedidosShopeeSimulados(Math.floor(Date.now() / 1000));
+  if (sandbox) {
+    const conta = contaPorId(SHP)!;
+    const cs = cacheDaConta(cache, conta);
+    const tok = JSON.parse(readFileSync(sandboxTok!, 'utf8'));
+    await cs.set(KShopee.cadeia, JSON.stringify({
+      access: tok.access_token, expiresAt: (tok.obtido + tok.expire_in) * 1000, refresh: tok.refresh_token,
+      refreshExpiresAt: Date.now() + 30 * 86_400_000, geracao: 'previa-sandbox', loja: { shopId: tok.shop_id, nome: 'Loja de teste (sandbox)', regiao: 'BR' },
+    }));
+    try {
+      for (let i = 0; i < 40; i++) { const r = await executarPassoShopee(cs, conta, { cargaInicialDias: 45 }); if (r.concluido) break; }
+    } finally {
+      // A renovação gira o refresh token: devolve o par atual ao arquivo local.
+      const raw = await cs.get(KShopee.cadeia);
+      if (raw) { const c = JSON.parse(raw); if (c.refresh !== tok.refresh_token) writeFileSync(sandboxTok!, JSON.stringify({ ...tok, access_token: c.access, refresh_token: c.refresh, expire_in: Math.round((c.expiresAt - Date.now()) / 1000), obtido: Math.floor(Date.now() / 1000) }), { mode: 0o600 }); }
+    }
+  } else if (op.shopee) {
+    // PREVIA_SHOPEE_FIXTURE: respostas reais capturadas no sandbox (sem tokens nem dados de comprador).
+    const fixture = process.env.PREVIA_SHOPEE_FIXTURE;
+    const dados = fixture ? JSON.parse(readFileSync(fixture, 'utf8')) : pedidosShopeeSimulados(Math.floor(Date.now() / 1000));
     const shp = criarShopeeSimulada({ pedidos: dados.pedidos, escrow: dados.escrow, liberados: dados.liberados, pendentes: dados.pendentes, loja: { shop_name: 'Overwine (simulada)', region: 'BR' } });
     const antes = globalThis.fetch;
     globalThis.fetch = (async (input: any, init?: any) => {

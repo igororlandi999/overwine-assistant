@@ -56,12 +56,13 @@ const iso = (s: unknown): string | null => (typeof s === 'number' && s > 0 ? new
 const txt = (v: unknown, n = 80): string | null => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null);
 
 /**
- * A resposta documentada traz `income_detail_list` e `next_page.cursor`; o
- * formato exato da lista (array direto ou objeto com `income_detail_list_item`)
- * não é inequívoco na documentação, então os dois são aceitos.
+ * A API real (sandbox v2, 16/12/2026) devolve a lista em `list` e o cursor em
+ * `next_page.cursor` (ausente na última página). A documentação fala em
+ * `income_detail_list` (array ou objeto com `income_detail_list_item`); esses
+ * formatos seguem aceitos como reserva.
  */
 export function itensDaResposta(r: Record<string, unknown>): { itens: ItemApi[]; cursor: string } {
-  const l = r.income_detail_list as unknown;
+  const l = (Array.isArray(r.list) ? r.list : r.income_detail_list) as unknown;
   let itens: ItemApi[] = [];
   if (Array.isArray(l)) itens = l as ItemApi[];
   else if (l && typeof l === 'object') {

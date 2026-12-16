@@ -138,11 +138,11 @@ export function criarShopeeSimulada(c: CenarioShopee) {
       const ini = p.cursor ? Number(p.cursor) : 0;
       const pag = todos.slice(ini, ini + ps);
       const prox = ini + ps < todos.length ? String(ini + ps) : '';
-      return resp(200, { request_id: 'r', error: '', response: { income_detail_list: pag, next_page: { cursor: prox, page_size: ps } } });
+      return resp(200, { request_id: 'r', error: '', response: { list: pag, ...(prox ? { next_page: { cursor: prox, page_size: ps } } : {}) } });
     }
     if (caminho === '/api/v2/payment/get_escrow_detail') {
       const e = c.escrow?.[p.order_sn];
-      if (!e) return erro('error_param');
+      if (!e) return erro('order_not_found'); // como o sandbox v2 responde (HTTP 200)
       return resp(200, { request_id: 'r', error: '', response: { order_sn: p.order_sn, buyer_user_name: 'comprador_ficticio', return_order_sn_list: [], ...e } });
     }
     return erro('error_not_found', 404);
