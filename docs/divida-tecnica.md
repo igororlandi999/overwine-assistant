@@ -32,3 +32,29 @@ do pedido (fica abaixo do faturamento).
 
 **Antes de mudar:** medir a parcela de pedidos multi-item por canal e mostrar
 o antes/depois dos 10 maiores produtos de cada conta para aprovação.
+
+## DT-02 — Reconstrução do catálogo do Mercado Livre falhando (Overwine)
+
+Registrada em 16/12/2026, durante a integração da Shopee. Tarefa independente;
+não faz parte da integração e não foi alterada por ela.
+
+**Sintoma:** o dashboard mostra "Catálogo Mercado Livre desatualizado (18:29)"
+(última reconstrução completa em 15/12, 18h29) e o aviso "Dashboard carregado
+com falhas: catálogo não atualizou (exibindo a última cópia)".
+
+**Evidência (logs de produção, 16/12):**
+- `[items-catalog] construcao incompleta motivos=lote_falhou` (aviso) a cada
+  abertura do dashboard, já no deployment anterior `dpl_F7sP57…` (`ea8f809`) e
+  no atual `dpl_3icgA5…` (`99e5c88`);
+- `[items-catalog] falha na reconstrucao` (erro, exceção em
+  `reconstruirCatalogo`) em 14:35:51 UTC.
+
+**Onde:** `api/items/[resource].ts` → `catalogoDaConta` → `reconstruirCatalogo`
+(lotes de itens do ML). Nenhum desses arquivos mudou no PR #16.
+
+**Efeito:** o catálogo publicado não se perde (a rota serve a cópia anterior),
+mas anúncios, estoque e status ficam congelados na foto de 15/12 18h29.
+
+**Próximo passo sugerido:** logar o motivo do lote que falha (status HTTP do
+ML, item/lote, sem dados sensíveis), reproduzir em preview e conferir limites
+da API de itens do ML e a validade do token da conta Overwine.
