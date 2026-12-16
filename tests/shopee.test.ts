@@ -537,6 +537,34 @@ describe('leitura e indicadores', () => {
     expect(shp.ml).toEqual([]);
   });
 
+  it('shopee-relatorio: leitura administrativa do período com a conta fora do dashboard, mesmos números das métricas', async () => {
+    const shp = await autorizar(usarShopee(cenario()));
+    await sincronizarAteConcluir();
+    const m = (await chamar(ordersHandler, { query: { resource: 'metrics', contas: 'alemmar-shopee', from: '2026-12-01', to: '2026-12-31' }, headers: auth() })).json();
+    process.env.CONTAS_ATIVAS = 'overwine-ml';
+    resetEnvForTests();
+    const rel = (h: Record<string, string>, body: unknown) => chamar(authHandler, { method: 'POST', query: { action: 'shopee-relatorio' }, headers: h, body });
+    expect((await rel({ ...auth(), 'x-admin-key': TEST_ENV.ADMIN_KEY, 'content-type': 'application/json' }, { conta: 'alemmar-shopee', de: '2026-12-01', ate: '2026-12-31' })).statusCode).toBe(403);
+    expect((await rel(adminShopee(), { conta: 'alemmar-shopee', de: '2026-12-31', ate: '2026-12-01' })).statusCode).toBe(400);
+    const r = await rel(adminShopee(), { conta: 'alemmar-shopee', de: '2026-12-01', ate: '2026-12-31', dados: true });
+    expect(r.statusCode, r.body).toBe(200);
+    const j = r.json();
+    expect(j.vendas.bruto).toBeCloseTo(m.periodo.faturamento.bruto, 2);
+    expect(j.vendas.pedidos).toBe(m.periodo.pedidos);
+    expect(j.vendas.unidades).toBe(m.periodo.unidades);
+    expect(j.financeiro.repasses).toEqual(m.financeiro.porConta['alemmar-shopee'].shopee.repasses);
+    expect(j.ranking.reduce((s: number, x: any) => s + x.unidades, 0)).toBe(j.vendas.unidades);
+    // Campos pessoais da Shopee nunca aparecem (motivo de cancelamento é categoria, não dado pessoal).
+    expect(r.body).not.toMatch(/"(buyer_username|buyer_user_id|buyer_user_name|recipient_address|buyer_cpf_id|phone|access_token|refresh_token)"/);
+    // Trava desligada: 503, nada é lido.
+    delete process.env.SHOPEE_ALEMMAR_ENABLED;
+    resetEnvForTests();
+    expect((await rel(adminShopee(), { conta: 'alemmar-shopee', de: '2026-12-01', ate: '2026-12-31' })).statusCode).toBe(503);
+    // Conta de outro canal é recusada: a ação só lê o namespace da conta Shopee.
+    expect((await rel(adminShopee(), { conta: 'overwine-ml', de: '2026-12-01', ate: '2026-12-31' })).statusCode).toBe(400);
+    expect(shp.ml).toEqual([]);
+  });
+
   it('rotas existentes servem a Shopee: status, lista, métricas e catálogo declarado; ML nunca chamado', async () => {
     const shp = await autorizar(usarShopee(cenario()));
     await sincronizarAteConcluir();
